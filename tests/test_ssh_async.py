@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
@@ -465,7 +466,7 @@ async def test_execute_skips_close_if_already_closed(mock_establish_conn):
         mock_conn.close.assert_not_called()
 
 
-async def test_retry_connect_uses_strong_macs_only(tmp_path):
+async def test_retry_connect_uses_strong_macs_only(tmp_path) -> None:
     """Connection attempts must not offer weak message authentication codes."""
     from unittest.mock import AsyncMock, patch
 
@@ -475,7 +476,7 @@ async def test_retry_connect_uses_strong_macs_only(tmp_path):
     kh = tmp_path / "known_hosts"
     kh.write_text("", encoding="utf-8")
     policy = HostKeyPolicy(known_hosts_path=kh)
-    seen: dict[str, object] = {}
+    seen: dict[str, Any] = {}
 
     async def fake_connect(**kwargs):
         seen.update(kwargs)

@@ -28,6 +28,11 @@ from ..ssh import (
 )
 from .ansi import _AnsiState, ansi_to_urwid_markup
 
+# Sizes urwid may pass to a widget's render/mouse_event callbacks. This
+# wrapper is always laid out as a box, but the widened annotation is required
+# to remain compatible with urwid.Widget's methods.
+UrwidSize = tuple[()] | tuple[int] | tuple[int, int]
+
 
 class ListBoxWithScrollBar(urwid.WidgetWrap):
     """A ListBox with a visual scrollbar."""
@@ -51,11 +56,10 @@ class ListBoxWithScrollBar(urwid.WidgetWrap):
         )
         super().__init__(self._wrapped_widget)
 
-    def render(
-        self, size: tuple[int, int], focus: bool = False
-    ) -> urwid.Canvas:
+    def render(self, size: UrwidSize, focus: bool = False) -> urwid.Canvas:
         """Render the widget and update the scrollbar."""
-        self._update_scrollbar(size)
+        if len(size) == 2:
+            self._update_scrollbar(size)
         return super().render(size, focus)
 
     def _update_scrollbar(self, size: tuple[int, int]) -> None:
@@ -111,7 +115,7 @@ class ListBoxWithScrollBar(urwid.WidgetWrap):
 
     def mouse_event(
         self,
-        size: tuple[int, int],
+        size: UrwidSize,
         event: str,
         button: int,
         col: int,
@@ -119,7 +123,7 @@ class ListBoxWithScrollBar(urwid.WidgetWrap):
         focus: bool,
     ) -> bool | None:
         """Handle mouse events, specifically for scrolling."""
-        if event == "mouse press":
+        if event == "mouse press" and len(size) == 2:
             if button == 4:  # Scroll up
                 self._list_box.keypress(size, "page up")
                 if self._tui:
@@ -130,6 +134,8 @@ class ListBoxWithScrollBar(urwid.WidgetWrap):
                 if self._tui:
                     self._tui._schedule_draw()
                 return True
+        if not size:
+            return None
         return self._list_box.mouse_event(size, event, button, col, row, focus)
 
 

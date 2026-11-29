@@ -255,7 +255,7 @@ async def test_connect_host_failure(mock_tui):
 
 
 @pytest.mark.asyncio
-async def test_run_command_interleaved_output_and_empty_lines(mock_tui):
+async def test_run_command_interleaved_output_and_empty_lines(mock_tui) -> None:
     """Tests interleaved command output and empty line handling."""
     mock_tui.asyncio_loop = asyncio.get_running_loop()
     mock_tui.separate_output = False

@@ -59,7 +59,7 @@ def test_process_command_exit_and_empty(mock_tui):
 
 
 @pytest.mark.asyncio
-async def test_run_command_separate_output(mock_tui):
+async def test_run_command_separate_output(mock_tui) -> None:
     """Tests command execution with separate_output=True."""
     mock_tui.asyncio_loop = asyncio.get_running_loop()
     mock_tui.separate_output = True
@@ -120,7 +120,7 @@ async def test_run_command_on_host_cancelled(mock_tui):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_commands_on_same_host_serialize(mock_tui):
+async def test_concurrent_commands_on_same_host_serialize(mock_tui) -> None:
     """Concurrent commands for one host must not interleave ANSI state."""
     mock_tui.asyncio_loop = asyncio.get_running_loop()
     host_name = "host-1"
