@@ -473,7 +473,11 @@ class HostKeyPolicy:
             except (asyncssh.KeyImportError, ValueError):
                 candidates = [blob.split(maxsplit=1)[0]]
             for alg in candidates:
-                name = alg.decode() if isinstance(alg, (bytes, bytearray)) else str(alg)
+                name = (
+                    alg.decode()
+                    if isinstance(alg, (bytes, bytearray))
+                    else str(alg)
+                )
                 if name not in seen:
                     seen.add(name)
                     algs.append(name)
