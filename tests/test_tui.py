@@ -461,3 +461,13 @@ def test_default_palette_light_and_dark(mock_tui):
         entry[0] == "body" and entry[1] == "black" for entry in light_palette
     )
     assert len(dark_palette) == len(light_palette)
+
+
+def test_populate_host_fg_colors_shuffles_across_runs(mock_tui):
+    """TUI host foreground colors shuffle randomly rather than staying static."""
+    assignments = set()
+    for _ in range(20):
+        mock_tui.host_fg_colors.clear()
+        mock_tui._populate_host_fg_colors()
+        assignments.add(tuple(sorted(mock_tui.host_fg_colors.items())))
+    assert len(assignments) > 1

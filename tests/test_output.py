@@ -16,6 +16,7 @@ from ananta.output import (
     calculate_remote_width,
     get_end_marker,
     get_prompt,
+    make_color_cycle,
     print_output,
 )
 
@@ -72,6 +73,40 @@ def test_get_end_marker_with_color():
     assert marker.startswith(prompt_color_code)
     assert "-" * 20 in marker
     assert marker.endswith(RESET)
+
+
+def test_make_color_cycle_shuffles_without_seed():
+    """Calling make_color_cycle without a seed shuffles colors randomly."""
+    original = list(ALL_COLORS)
+    orders = set()
+    for _ in range(20):
+        color_cycle = make_color_cycle(original)
+        order = tuple(next(color_cycle) for _ in range(len(ALL_COLORS)))
+        assert set(order) == set(ALL_COLORS)
+        orders.add(order)
+    # Input list must not be mutated in place
+    assert original == ALL_COLORS
+    # Across 20 runs over 6! = 720 permutations, orders must not stay static
+    assert len(orders) > 1
+
+
+def test_make_color_cycle_with_explicit_seed():
+    """Passing an explicit seed produces a reproducible color order."""
+    cycle_a = make_color_cycle(ALL_COLORS, seed=123)
+    cycle_b = make_color_cycle(ALL_COLORS, seed=123)
+    order_a = [next(cycle_a) for _ in range(len(ALL_COLORS))]
+    order_b = [next(cycle_b) for _ in range(len(ALL_COLORS))]
+    assert order_a == order_b
+    assert set(order_a) == set(ALL_COLORS)
+
+
+def test_get_host_color_cycles_all_colors_before_repeating():
+    """Hosts receive distinct colors until the full palette wraps around."""
+    assigned = [_get_host_color(f"host-{i}") for i in range(len(ALL_COLORS))]
+    assert len(set(assigned)) == len(ALL_COLORS)
+    assert set(assigned) == set(ALL_COLORS)
+    # Next host wraps around to the first color in the cycle
+    assert _get_host_color("host-wrap") == assigned[0]
 
 
 # --- Tests for adjust_cursor_with_prompt ---
