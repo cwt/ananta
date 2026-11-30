@@ -29,13 +29,12 @@ async def retry_connect(
     client hook; a detected key change fails fast without retries.
     """
     last_error: asyncssh.Error | OSError | asyncio.TimeoutError | None = None
-    # Prefer algorithms that are cheap in software on hosts without AES/SHA
+    # Prefer ciphers that are fast in software on hosts without AES/CLMUL
     # hardware extensions (e.g. older RISC-V64 CPUs): ChaCha20-Poly1305 avoids
-    # AES rounds and needs no separate MAC pass, and X25519 is the cheapest
-    # modern KEX. The '^' prefix prepends to asyncssh's defaults rather than
-    # replacing them, so slower/PQ alternatives remain available as fallbacks.
-    algorithm_options = {
-        "kex_algs": "^curve25519-sha256,curve25519-sha256@libssh.org",
+    # AES rounds and needs no separate MAC pass, followed by AES-GCM and CTR.
+    # Leave kex_algs unset so asyncssh keeps its PQ/X25519 defaults and honors
+    # ~/.ssh/config KexAlgorithms.
+    algorithm_options: dict[str, list[str]] = {
         "encryption_algs": [
             "chacha20-poly1305@openssh.com",
             "aes128-gcm@openssh.com",
@@ -43,7 +42,12 @@ async def retry_connect(
             "aes128-ctr",  # last resort: needs a separate MAC pass
             "aes256-ctr",
         ],
-        "mac_algs": ["hmac-sha2-256", "hmac-sha2-512"],
+        "mac_algs": [
+            "hmac-sha2-256-etm@openssh.com",
+            "hmac-sha2-512-etm@openssh.com",
+            "hmac-sha2-256",
+            "hmac-sha2-512",
+        ],
     }
     entry = _host_entry_name(ip_address, ssh_port)
     # Prefer key types recorded for this host, as OpenSSH does for known

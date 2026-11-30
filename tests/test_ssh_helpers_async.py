@@ -406,3 +406,48 @@ async def test_retry_connect_fails_immediately_if_no_retries_allowed_ssh_error(
             excinfo.value
         )
         assert mock_connect.call_count == 1
+
+
+async def test_retry_connect_algorithm_preferences(
+    host_key_policy: HostKeyPolicy,
+) -> None:
+    """Verify cipher/MAC preferences, no kex_algs override, and asyncssh option validity."""
+    with patch(
+        "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+    ) as mock_connect:
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+
+    kwargs = mock_connect.call_args.kwargs
+    assert "kex_algs" not in kwargs
+    assert kwargs["encryption_algs"] == [
+        "chacha20-poly1305@openssh.com",
+        "aes128-gcm@openssh.com",
+        "aes256-gcm@openssh.com",
+        "aes128-ctr",
+        "aes256-ctr",
+    ]
+    assert kwargs["mac_algs"] == [
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+    ]
+
+    opts = asyncssh.SSHClientConnectionOptions(
+        config=None,
+        encryption_algs=kwargs["encryption_algs"],
+        mac_algs=kwargs["mac_algs"],
+    )
+    assert opts.encryption_algs[0] == b"chacha20-poly1305@openssh.com"
+    assert opts.mac_algs[0] == b"hmac-sha2-256-etm@openssh.com"
+    assert b"curve25519-sha256" in opts.kex_algs
