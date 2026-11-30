@@ -154,7 +154,7 @@ ananta <options> [hosts file] [command]
 $ ananta hosts.csv uptime
 
 # Run 'sensors' with separate output on all hosts in a CSV hosts file
-$ ananta -s host.csv sensors
+$ ananta -s hosts.csv sensors
 
 # Run 'fastfetch' with cursor control enabled and separate output on all hosts in a TOML hosts file
 $ ananta -cs hosts.toml fastfetch

@@ -47,8 +47,18 @@ Scope notes for security reviewers:
 - Hashed (`|1|salt|hash`) known_hosts entries are supported; wildcard host
   patterns and certificate authority entries (`@cert-authority`) are
   currently ignored rather than trusted.
+- Multi-type known_hosts entries are verified per key type with recorded
+  signature algorithms preferred during negotiation; `--override-mismatched-keys`
+  replaces only the mismatched key type rather than dropping valid keys of
+  other types.
 - Host keys are verified during the pre-flight connect phase using the same
   connection that later executes commands, avoiding a check-then-use gap.
+- Connections prefer AEAD ciphers (`chacha20-poly1305@openssh.com`,
+  `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`), Encrypt-then-MAC SHA-2
+  MACs (`hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`)
+  ahead of MtE when CTR fallback is used, and AsyncSSH's default key exchange
+  list (including hybrid post-quantum `mlkem768x25519-sha256` and
+  `curve25519-sha256`).
 - The TUI applies the same policy and aborts the batch on mismatch; type
   `override` in the TUI to accept the new keys and reconnect, matching the
   non-TUI `--override-mismatched-keys` + `CONFIRM` flow.
