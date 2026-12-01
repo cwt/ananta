@@ -635,12 +635,113 @@ class TestAgainstRealSSHServer:
         assert kh.read_text(encoding="utf-8") == f"[127.0.0.1]:{port} {blob}\n"
 
 
-async def test_non_utf8_known_hosts_does_not_crash(tmp_path, key_a):
-    """A non-UTF8 known_hosts file must not crash policy loading."""
+async def test_non_utf8_comment_preserves_valid_known_hosts_entries_and_rewrite(
+    tmp_path, key_a, key_b
+):
+    """Non-UTF-8 bytes in known_hosts must not disable checking or wipe the file."""
     kh = tmp_path / "known_hosts"
-    kh.write_bytes(b"web-01 ssh-ed25519 AAAA\n\xff\n")
+    blob_a = _openssh_blob(key_a).encode("ascii")
+    blob_b = _openssh_blob(key_b).encode("ascii")
+    kh.write_bytes(
+        b"# caf\xe9 comment\n"
+        + b"keep-host "
+        + blob_a
+        + b"\n"
+        + b"web-01 "
+        + blob_a
+        + b"\n"
+        + b"\xff\n"
+    )
     policy = HostKeyPolicy(known_hosts_path=kh)
-    assert policy.validate_key("web-01", "web-01", key_a) is True
+    # Matching key succeeds, mismatched key fails (no fail-open TOFU).
+    assert policy.validate_key("keep-host", "keep-host", key_a) is True
+    assert policy.validate_key("web-01", "web-01", key_b) is False
+    assert len(policy.mismatches) == 1
+
+    # Overriding web-01 preserves keep-host and the raw non-UTF-8 lines.
+    policy.apply_overrides()
+    rewritten = kh.read_bytes()
+    assert b"# caf\xe9 comment\n" in rewritten
+    assert b"\xff\n" in rewritten
+    assert b"keep-host " + blob_a in rewritten
+    assert b"web-01 " + blob_b in rewritten
+
+
+async def test_revoked_key_is_always_rejected_and_cannot_be_overridden(
+    tmp_path, key_a, key_b
+):
+    """Keys marked @revoked in known_hosts are always rejected and non-overridable."""
+    kh = tmp_path / "known_hosts"
+    blob_a = _openssh_blob(key_a)
+    blob_b = _openssh_blob(key_b)
+    kh.write_text(
+        f"@revoked * {blob_a}\n" f"known-host {blob_b}\n",
+        encoding="utf-8",
+    )
+    policy = HostKeyPolicy(known_hosts_path=kh)
+
+    # Unknown host presenting a revoked key must be rejected (no TOFU).
+    assert policy.validate_key("new-host", "new-host", key_a) is False
+    assert len(policy.mismatches) == 1
+    assert policy.mismatches[0].old_fingerprint == "(revoked key)"
+    assert policy.mismatches[0].revoked is True
+    assert not policy.added_keys
+
+    # Known host presenting the revoked key is also rejected.
+    assert policy.validate_key("known-host", "known-host", key_a) is False
+
+    # apply_overrides() must refuse to override revoked keys.
+    policy.apply_overrides()
+    assert len(policy.mismatches) == 2
+    assert policy.validate_key("new-host", "new-host", key_a) is False
+    content = kh.read_text(encoding="utf-8")
+    assert f"new-host {blob_a}" not in content
+    assert f"@revoked * {blob_a}" in content
+
+
+async def test_server_with_host_certificate_falls_back_to_plain_host_key(
+    tmp_path,
+):
+    """TOFU connects cleanly to servers that offer both a HostCertificate and plain key."""
+    from ananta.ssh import _close_ssh_connection
+
+    ca_key = asyncssh.generate_private_key("ssh-ed25519")
+    host_key_ed = asyncssh.generate_private_key("ssh-ed25519")
+    host_key_rsa = asyncssh.generate_private_key("ssh-rsa")
+    cert = ca_key.generate_host_certificate(
+        host_key_ed, "host-cert", principals=["127.0.0.1"]
+    )
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return False
+
+    server = await asyncssh.create_server(
+        Server,
+        "127.0.0.1",
+        0,
+        server_host_keys=[(host_key_ed, cert), host_key_rsa],
+    )
+    port = server.sockets[0].getsockname()[1]
+    kh = tmp_path / "known_hosts"
+    policy = HostKeyPolicy(known_hosts_path=kh)
+
+    try:
+        conn = await retry_connect(
+            ip_address="127.0.0.1",
+            ssh_port=port,
+            username="u",
+            client_keys=[],
+            timeout=5,
+            max_retries=0,
+            policy=policy,
+        )
+        await _close_ssh_connection(conn)
+    finally:
+        server.close()
+
+    assert len(policy.added_keys) == 1
+    assert f"[127.0.0.1]:{port}" in kh.read_text(encoding="utf-8")
 
 
 async def test_unreadable_known_hosts_fails_closed(tmp_path, key_a):
@@ -650,7 +751,7 @@ async def test_unreadable_known_hosts_fails_closed(tmp_path, key_a):
     kh = tmp_path / "known_hosts"
     kh.write_text("seed ssh-ed25519 AAAA\n", encoding="utf-8")
     with patch(
-        "pathlib.Path.read_text", side_effect=OSError(13, "Permission denied")
+        "pathlib.Path.read_bytes", side_effect=OSError(13, "Permission denied")
     ):
         policy = HostKeyPolicy(known_hosts_path=kh)
         assert policy.validate_key("newhost", "newhost", key_a) is False

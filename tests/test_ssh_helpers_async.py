@@ -438,6 +438,11 @@ async def test_retry_connect_algorithm_preferences(
     assert "ssh-dss" not in kwargs["signature_algs"]
     assert "ssh-rsa" not in kwargs["server_host_key_algs"]
     assert "ssh-dss" not in kwargs["server_host_key_algs"]
+    assert not any(
+        "-cert-v01@openssh.com" in alg for alg in kwargs["server_host_key_algs"]
+    )
+    assert kwargs["x509_trusted_certs"] is None
+    assert kwargs["x509_trusted_cert_paths"] == []
     assert kwargs["encryption_algs"] == [
         "chacha20-poly1305@openssh.com",
         "aes128-gcm@openssh.com",

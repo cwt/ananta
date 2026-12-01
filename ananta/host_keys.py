@@ -27,7 +27,8 @@ from .output import sanitize_control_chars
 
 DEFAULT_KNOWN_HOSTS_PATH = Path("~/.ssh/known_hosts").expanduser()
 
-# Marker-prefixed entries (@cert-authority/@revoked) are out of scope for v1.
+# @revoked entries are enforced; other marker lines (e.g. @cert-authority)
+# are preserved untouched without being trusted.
 _MARKERS = ("@",)
 # Legacy SHA-1 / 1024-bit signature algorithms disallowed during negotiation.
 _DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
@@ -90,6 +91,7 @@ class MismatchRecord:
     old_blob: str = (
         ""  # Recorded key that was replaced (for type-scoped override)
     )
+    revoked: bool = False
 
 
 class HostKeyPolicy:
@@ -115,6 +117,7 @@ class HostKeyPolicy:
         self._hashed_index: list[tuple[str, str]] = (
             []
         )  # (hashed_name, first_name)
+        self._revoked_blobs: set[str] = set()
 
         self._lock = threading.Lock()
         self._added: list[tuple[str, str]] = []  # (entry, fingerprint)
@@ -127,22 +130,28 @@ class HostKeyPolicy:
 
     def _load_known_hosts(self) -> None:
         try:
-            raw_lines = self.path.read_text(encoding="utf-8").splitlines()
+            raw_bytes_lines = self.path.read_bytes().splitlines()
         except FileNotFoundError:
             return
-        except UnicodeError:
-            return  # Non-UTF8 file: ignore contents instead of crashing.
         except OSError:
             self._load_failed = True
             return  # Unreadable file: fail closed, do not trust new keys.
 
-        for raw in raw_lines:
+        for raw_bytes in raw_bytes_lines:
+            # Decode per line with surrogateescape so a single non-UTF-8 byte
+            # (e.g. in a comment) never aborts loading or corrupts rewrites.
+            raw = raw_bytes.decode("utf-8", errors="surrogateescape")
             stripped = raw.strip()
             if not stripped or stripped.startswith("#"):
                 self._file_lines.append(raw)
                 self._line_index.append([])
                 continue
             fields = stripped.split()
+            if fields[0] == "@revoked" and len(fields) >= 4:
+                self._revoked_blobs.add(f"{fields[2]} {fields[3]}")
+                self._file_lines.append(raw)
+                self._line_index.append([])
+                continue
             if len(fields) < 3 or fields[0].startswith(_MARKERS):
                 self._file_lines.append(raw)
                 self._line_index.append([])
@@ -227,6 +236,27 @@ class HostKeyPolicy:
         presented = self._blob(key)
         presented_type = presented.split(maxsplit=1)[0]
         with self._lock:
+            if presented in self._revoked_blobs:
+                existing = next(
+                    (m for m in self._mismatches if m.entry == entry), None
+                )
+                if existing is None:
+                    self._mismatches.append(
+                        MismatchRecord(
+                            entry=entry,
+                            old_fingerprint="(revoked key)",
+                            new_fingerprint=key.get_fingerprint(),
+                            new_blob=presented,
+                            revoked=True,
+                        )
+                    )
+                else:
+                    existing.old_fingerprint = "(revoked key)"
+                    existing.new_fingerprint = key.get_fingerprint()
+                    existing.new_blob = presented
+                    existing.old_blob = ""
+                    existing.revoked = True
+                return False
             recorded_blobs = self._find_recorded_blobs(entry, hostname)
             same_type = [
                 b
@@ -335,7 +365,13 @@ class HostKeyPolicy:
     def apply_overrides(self) -> None:
         """Replace mismatched keys, but only lines of the mismatched type."""
         with self._lock:
+            remaining_mismatches: list[MismatchRecord] = []
+            applied_any = False
             for record in self._mismatches:
+                if record.revoked or record.new_blob in self._revoked_blobs:
+                    remaining_mismatches.append(record)
+                    continue
+                applied_any = True
                 aliases = _equivalent_entry_names(record.entry)
                 mismatched_type = (
                     record.old_blob.split(maxsplit=1)[0]
@@ -357,8 +393,9 @@ class HostKeyPolicy:
                 new_line = f"{record.entry} {record.new_blob}"
                 self._file_lines.append(new_line)
                 self._line_index.append([record.entry])
-            self._mismatches.clear()
-            self._rewrite_file()
+            self._mismatches[:] = remaining_mismatches
+            if applied_any:
+                self._rewrite_file()
 
     def _remove_entry_from_lines(
         self, entry: str, mismatched_type=None
@@ -422,7 +459,9 @@ class HostKeyPolicy:
             dir=str(self.path.parent), prefix=".known_hosts."
         )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(
+                fd, "w", encoding="utf-8", errors="surrogateescape"
+            ) as fh:
                 fh.write(content)
             os.replace(tmp_path, self.path)
         except OSError:

@@ -98,6 +98,8 @@ async def retry_connect(
                 # matcher finds nothing and defers every decision to our
                 # client hook below (None would skip validation entirely).
                 known_hosts=os.devnull,
+                x509_trusted_certs=None,
+                x509_trusted_cert_paths=[],
                 compression_algs=None,
                 client_factory=make_client_factory(policy, entry, ip_address),
                 server_host_key_algs=server_host_key_algs,
