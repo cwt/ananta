@@ -480,6 +480,7 @@ async def test_retry_connect_uses_strong_macs_only(tmp_path) -> None:
         )
 
     with (
+        patch("ananta.ssh._get_host_ssh_config", return_value=None),
         patch("ananta.ssh.asyncssh.connect", side_effect=fake_connect),
         patch("ananta.ssh.asyncio.sleep", new_callable=AsyncMock),
         pytest.raises(ConnectionError),

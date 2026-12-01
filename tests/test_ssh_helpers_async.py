@@ -11,6 +11,15 @@ from ananta.ssh import retry_connect
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.fixture(autouse=True)
+def isolate_user_ssh_config(monkeypatch):
+    """Ensure tests do not depend on the developer's local ~/.ssh/config."""
+    monkeypatch.setattr(
+        "ananta.ssh._get_host_ssh_config",
+        MagicMock(return_value=None),
+    )
+
+
 @pytest.fixture
 def host_key_policy(tmp_path):
     """Empty known_hosts in a temp dir: every connect is TOFU-trusted,
@@ -471,6 +480,8 @@ async def test_retry_connect_algorithm_preferences(
     assert kwargs["gss_delegate_creds"] is False
     assert kwargs["ignore_encrypted"] is True
     assert "agent_identities" not in kwargs
+    from ananta.ssh import _strong_mac_algs
+
     assert kwargs["encryption_algs"] == [
         "chacha20-poly1305@openssh.com",
         "aes128-gcm@openssh.com",
@@ -478,12 +489,10 @@ async def test_retry_connect_algorithm_preferences(
         "aes128-ctr",
         "aes256-ctr",
     ]
-    assert kwargs["mac_algs"] == [
-        "hmac-sha2-256-etm@openssh.com",
-        "hmac-sha2-512-etm@openssh.com",
-        "hmac-sha2-256",
-        "hmac-sha2-512",
-    ]
+    assert kwargs["mac_algs"] == _strong_mac_algs()
+    assert not any(
+        "sha1" in alg or "umac-64" in alg for alg in kwargs["mac_algs"]
+    )
 
     opts = asyncssh.SSHClientConnectionOptions(
         config=None,
@@ -494,7 +503,7 @@ async def test_retry_connect_algorithm_preferences(
         server_host_key_algs=kwargs["server_host_key_algs"],
     )
     assert opts.encryption_algs[0] == b"chacha20-poly1305@openssh.com"
-    assert opts.mac_algs[0] == b"hmac-sha2-256-etm@openssh.com"
+    assert opts.mac_algs[0] == kwargs["mac_algs"][0].encode("ascii")
     assert b"curve25519-sha256" in opts.kex_algs
     assert b"diffie-hellman-group14-sha1" not in opts.kex_algs
     assert b"ssh-rsa" not in opts.signature_algs
@@ -632,3 +641,80 @@ async def test_kex_algs_runtime_filtering_and_ssh_config_override(
             policy=host_key_policy,
         )
     assert "kex_algs" not in mock_connect.call_args.kwargs
+
+
+async def test_mac_algs_runtime_filtering_and_ssh_config_override(
+    host_key_policy: HostKeyPolicy,
+) -> None:
+    """UMAC-128 is enabled only when supported; ~/.ssh/config Ciphers/MACs win."""
+    from ananta.ssh import _strong_mac_algs
+
+    # Runtime WITH libnettle (umac-128 supported)
+    with patch(
+        "ananta.ssh.get_mac_algs",
+        return_value=[
+            b"umac-64-etm@openssh.com",
+            b"umac-128-etm@openssh.com",
+            b"hmac-sha2-256-etm@openssh.com",
+            b"hmac-sha2-512-etm@openssh.com",
+            b"umac-128@openssh.com",
+            b"hmac-sha2-256",
+            b"hmac-sha2-512",
+        ],
+    ):
+        with_umac = _strong_mac_algs()
+    assert with_umac == [
+        "umac-128-etm@openssh.com",
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "umac-128@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+    ]
+
+    # Runtime WITHOUT libnettle (no UMAC support)
+    with patch(
+        "ananta.ssh.get_mac_algs",
+        return_value=[
+            b"hmac-sha2-256-etm@openssh.com",
+            b"hmac-sha2-512-etm@openssh.com",
+            b"hmac-sha2-256",
+            b"hmac-sha2-512",
+        ],
+    ):
+        without_umac = _strong_mac_algs()
+    assert without_umac == [
+        "hmac-sha2-256-etm@openssh.com",
+        "hmac-sha2-512-etm@openssh.com",
+        "hmac-sha2-256",
+        "hmac-sha2-512",
+    ]
+
+    # When ~/.ssh/config sets Ciphers and MACs, retry_connect defers to them
+    def fake_get(key: str, default: object = None) -> object:
+        if key == "Ciphers":
+            return "aes128-ctr"
+        if key == "MACs":
+            return "hmac-sha2-512"
+        return default
+
+    fake_cfg = MagicMock()
+    fake_cfg.get.side_effect = fake_get
+    with (
+        patch("ananta.ssh._get_host_ssh_config", return_value=fake_cfg),
+        patch(
+            "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+        ) as mock_connect,
+    ):
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+    assert "encryption_algs" not in mock_connect.call_args.kwargs
+    assert "mac_algs" not in mock_connect.call_args.kwargs

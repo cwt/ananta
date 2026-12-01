@@ -9,6 +9,7 @@ from pathlib import Path
 import asyncssh
 from asyncssh.config import SSHClientConfig, SSHConfig
 from asyncssh.kex import get_kex_algs
+from asyncssh.mac import get_mac_algs
 
 from ananta.host_keys import (
     HostKeyChangedError,
@@ -32,6 +33,16 @@ PREFERRED_KEX_ALGS: tuple[str, ...] = (
     "mlkem768nistp256-sha256",
     "ecdh-sha2-nistp384",
     "diffie-hellman-group14-sha256",
+)
+# Prefer 128-bit Encrypt-then-MAC UMAC (when libnettle is present) ahead of
+# SHA-2 EtM and MtE MACs for CTR fallbacks on CPUs without SHA extensions.
+PREFERRED_MAC_ALGS: tuple[str, ...] = (
+    "umac-128-etm@openssh.com",
+    "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512-etm@openssh.com",
+    "umac-128@openssh.com",
+    "hmac-sha2-256",
+    "hmac-sha2-512",
 )
 _STREAM_READ_CHUNK_SIZE = 8192
 _MAX_STREAM_LINE_LENGTH = 65536
@@ -68,6 +79,12 @@ def _strong_kex_algs() -> list[str]:
     """Return software-fast KEX algorithms supported by the active asyncssh runtime."""
     supported = {raw.decode("ascii") for raw in get_kex_algs()}
     return [alg for alg in PREFERRED_KEX_ALGS if alg in supported]
+
+
+def _strong_mac_algs() -> list[str]:
+    """Return strong 128/256/512-bit MACs supported by the active asyncssh runtime."""
+    supported = {raw.decode("ascii") for raw in get_mac_algs()}
+    return [alg for alg in PREFERRED_MAC_ALGS if alg in supported]
 
 
 def _strong_sig_algs() -> list[str]:
@@ -121,23 +138,20 @@ async def retry_connect(
     default_sig_algs = _strong_sig_algs()
     host_ssh_config = _get_host_ssh_config(ip_address, ssh_port, username)
     algorithm_options: dict[str, list[str]] = {
-        "encryption_algs": [
+        "signature_algs": default_sig_algs,
+    }
+    if not (host_ssh_config and host_ssh_config.get("KexAlgorithms")):
+        algorithm_options["kex_algs"] = _strong_kex_algs()
+    if not (host_ssh_config and host_ssh_config.get("Ciphers")):
+        algorithm_options["encryption_algs"] = [
             "chacha20-poly1305@openssh.com",
             "aes128-gcm@openssh.com",
             "aes256-gcm@openssh.com",
             "aes128-ctr",  # last resort: needs a separate MAC pass
             "aes256-ctr",
-        ],
-        "mac_algs": [
-            "hmac-sha2-256-etm@openssh.com",
-            "hmac-sha2-512-etm@openssh.com",
-            "hmac-sha2-256",
-            "hmac-sha2-512",
-        ],
-        "signature_algs": default_sig_algs,
-    }
-    if not (host_ssh_config and host_ssh_config.get("KexAlgorithms")):
-        algorithm_options["kex_algs"] = _strong_kex_algs()
+        ]
+    if not (host_ssh_config and host_ssh_config.get("MACs")):
+        algorithm_options["mac_algs"] = _strong_mac_algs()
     entry = _host_entry_name(ip_address, ssh_port)
     # Prefer key types recorded for this host, as OpenSSH does for known
     # hosts, so the server cannot negotiate an unrecorded (downgrade) type.
