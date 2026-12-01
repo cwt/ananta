@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import asyncssh
+from asyncssh.public_key import get_public_key_algs
 
 from .output import sanitize_control_chars
 
@@ -41,6 +42,36 @@ DEFAULT_KNOWN_HOSTS_PATH = Path("~/.ssh/known_hosts").expanduser()
 _MARKERS = ("@",)
 # Legacy SHA-1 / 1024-bit signature algorithms disallowed during negotiation.
 _DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
+
+# Software-fast signature algorithm priority order (Ed25519 -> ECDSA -> RSA-SHA2).
+# Placing ssh-ed25519 first avoids expensive 3072-bit RSA signing on CPUs without
+# crypto accelerators, and keeping rsa-sha2-256 ahead of rsa-sha2-512 avoids
+# 64-bit SHA-512 emulation overhead on 32-bit targets.
+PREFERRED_SIG_ALGS: tuple[str, ...] = (
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-ed448",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-256",
+    "rsa-sha2-512",
+)
+_SIG_ALG_PRIORITY: dict[str, int] = {
+    alg: idx for idx, alg in enumerate(PREFERRED_SIG_ALGS)
+}
+
+
+def _sig_alg_sort_key(alg: str) -> int:
+    """Return priority rank for sorting signature algorithms."""
+    return _SIG_ALG_PRIORITY.get(alg, len(_SIG_ALG_PRIORITY))
+
+
+def get_preferred_sig_algs() -> list[str]:
+    """Return preferred signature algorithms supported by the active asyncssh runtime."""
+    supported = {raw.decode("ascii") for raw in get_public_key_algs()}
+    return [alg for alg in PREFERRED_SIG_ALGS if alg in supported]
 
 
 def _host_entry_name(host: str, port: int) -> str:
@@ -628,6 +659,7 @@ class HostKeyPolicy:
                 if name not in seen:
                     seen.add(name)
                     algs.append(name)
+        algs.sort(key=_sig_alg_sort_key)
         return algs if algs else None
 
     def host_key_algorithms(self, entry: str, hostname: str) -> list[str]:

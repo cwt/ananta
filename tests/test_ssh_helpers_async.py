@@ -436,8 +436,13 @@ async def test_retry_connect_algorithm_preferences(
     assert "rsa2048-sha256" not in kwargs["kex_algs"]
     assert "ssh-rsa" not in kwargs["signature_algs"]
     assert "ssh-dss" not in kwargs["signature_algs"]
+    assert kwargs["signature_algs"][0] == "ssh-ed25519"
+    assert kwargs["signature_algs"].index("ssh-ed25519") < kwargs[
+        "signature_algs"
+    ].index("rsa-sha2-256")
     assert "ssh-rsa" not in kwargs["server_host_key_algs"]
     assert "ssh-dss" not in kwargs["server_host_key_algs"]
+    assert kwargs["server_host_key_algs"][0] == "ssh-ed25519"
     assert not any(
         "-cert-v01@openssh.com" in alg for alg in kwargs["server_host_key_algs"]
     )

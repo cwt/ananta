@@ -859,3 +859,64 @@ async def test_server_host_key_algs_excludes_sha1_rsa(tmp_path):
     assert "rsa-sha2-512" in algs
     assert "ssh-rsa" not in algs
     assert "ssh-dss" not in algs
+
+
+async def test_multi_key_known_hosts_prefers_ed25519_over_rsa(tmp_path):
+    """When both RSA and Ed25519 keys are recorded, Ed25519 is offered first."""
+    rsa_key = asyncssh.generate_private_key("ssh-rsa")
+    ed_key = asyncssh.generate_private_key("ssh-ed25519")
+    kh = tmp_path / "known_hosts"
+    kh.write_text(
+        f"multi-host {_openssh_blob(rsa_key)}\n"
+        f"multi-host {_openssh_blob(ed_key)}\n",
+        encoding="utf-8",
+    )
+    policy = HostKeyPolicy(known_hosts_path=kh)
+    algs = policy.server_host_key_algs("multi-host", "multi-host")
+    assert algs is not None
+    assert algs[0] == "ssh-ed25519"
+    assert algs.index("ssh-ed25519") < algs.index("rsa-sha2-256")
+    assert algs.index("rsa-sha2-256") < algs.index("rsa-sha2-512")
+
+
+async def test_tofu_negotiates_ed25519_ahead_of_rsa_on_dual_key_server(
+    tmp_path,
+):
+    """TOFU must negotiate ssh-ed25519 even when a server lists RSA first."""
+    from ananta.ssh import _close_ssh_connection
+
+    rsa_key = asyncssh.generate_private_key("ssh-rsa")
+    ed_key = asyncssh.generate_private_key("ssh-ed25519")
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, username):
+            return False
+
+    server = await asyncssh.create_server(
+        Server,
+        "127.0.0.1",
+        0,
+        server_host_keys=[rsa_key, ed_key],
+    )
+    port = server.sockets[0].getsockname()[1]
+    kh = tmp_path / "known_hosts"
+    policy = HostKeyPolicy(known_hosts_path=kh)
+
+    try:
+        conn = await retry_connect(
+            ip_address="127.0.0.1",
+            ssh_port=port,
+            username="u",
+            client_keys=[],
+            timeout=5,
+            max_retries=0,
+            policy=policy,
+        )
+        server_host_key = conn.get_server_host_key()
+        assert server_host_key is not None
+        assert server_host_key.get_algorithm() == "ssh-ed25519"
+        await _close_ssh_connection(conn)
+    finally:
+        server.close()
+
+    assert "ssh-ed25519" in kh.read_text(encoding="utf-8")

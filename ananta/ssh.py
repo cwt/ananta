@@ -5,19 +5,18 @@ from collections.abc import AsyncIterator
 
 import asyncssh
 from asyncssh.kex import get_default_kex_algs
-from asyncssh.public_key import get_default_public_key_algs
 
 from ananta.host_keys import (
     HostKeyChangedError,
     HostKeyPolicy,
     _host_entry_name,
+    get_preferred_sig_algs,
     make_client_factory,
 )
 from ananta.output import calculate_remote_width, get_end_marker
 
 from . import LINES, UNSPECIFIED_KEY_PATH
 
-_DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
 _DISALLOWED_KEX_ALGS = frozenset({"rsa2048-sha256"})
 _STREAM_READ_CHUNK_SIZE = 8192
 _MAX_STREAM_LINE_LENGTH = 65536
@@ -35,14 +34,8 @@ def _strong_kex_algs() -> list[str]:
 
 
 def _strong_sig_algs() -> list[str]:
-    """Return asyncssh's default public-key signature algorithms minus SHA-1/DSA."""
-    algs: list[str] = []
-    for raw_alg in get_default_public_key_algs():
-        name = raw_alg.decode("ascii")
-        if name in _DISALLOWED_SIG_ALGS:
-            continue
-        algs.append(name)
-    return algs
+    """Return software-fast, SHA-2/Ed25519 signature algorithms supported at runtime."""
+    return get_preferred_sig_algs()
 
 
 def _resolve_agent_identities(client_keys: list[str]) -> list[str]:
