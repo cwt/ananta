@@ -1,10 +1,39 @@
 import csv
 import math
 import os
+import re
 import sys
 from typing import Any
 
 from . import UNSPECIFIED_KEY_PATH
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _has_control_chars(value: str) -> bool:
+    """Return True if value contains C0/C1/DEL or Unicode Bidi control chars."""
+    return bool(_CONTROL_CHAR_RE.search(value))
+
+
+def _is_valid_host_address(value: str) -> bool:
+    """Validate an IP/hostname against control chars, whitespace, commas, or leading '@'."""
+    if not value or _has_control_chars(value):
+        return False
+    if any(ch.isspace() for ch in value) or "," in value:
+        return False
+    if value.startswith("@"):
+        return False
+    return True
+
+
+def _is_valid_username(value: str) -> bool:
+    """Validate an SSH username against control chars or whitespace."""
+    if not value or _has_control_chars(value):
+        return False
+    if any(ch.isspace() for ch in value):
+        return False
+    return True
+
 
 # A host record: (name, ip/hostname, ssh port, username, key_path, timeout, retries)
 Host = tuple[str, str, int, str, str, float, int]
@@ -269,6 +298,12 @@ def _get_hosts_from_toml(
                 f"TOML file '{toml_file_path}'."
             )
             continue
+        if _has_control_chars(host_name):
+            print(
+                f"Warning: Host name in '{toml_file_path}' contains invalid "
+                "control characters. Skipping!"
+            )
+            continue
 
         ip_address: str | None = host_config.get("ip")
         # ip_address accepts both IP address and resolvable hostname
@@ -289,6 +324,12 @@ def _get_hosts_from_toml(
                 )
             continue
         ip_address = ip_address.strip()
+        if not _is_valid_host_address(ip_address):
+            print(
+                f"Warning: Host '{host_name}' in '{toml_file_path}' has an "
+                "invalid 'ip' value. Skipping!"
+            )
+            continue
 
         try:
             port_str = host_config.get("port", default_port)
@@ -305,6 +346,12 @@ def _get_hosts_from_toml(
                 )
                 continue
             username = username.strip()
+            if not _is_valid_username(username):
+                print(
+                    f"Warning: Host '{host_name}' in '{toml_file_path}' has an "
+                    "invalid 'username' value. Skipping!"
+                )
+                continue
             raw_key_path = host_config.get("key_path", default_key_path)
             key_path = (
                 str(raw_key_path).strip()
@@ -419,6 +466,16 @@ def _get_hosts_from_csv(
                     print(
                         f"Hosts file (CSV): '{csv_file_path}' row {row_line} has "
                         "empty required fields (name, ip, user). Skipping!"
+                    )
+                    continue
+                if (
+                    _has_control_chars(host_name)
+                    or not _is_valid_host_address(ip_address)
+                    or not _is_valid_username(username)
+                ):
+                    print(
+                        f"Hosts file (CSV): '{csv_file_path}' row {row_line} has "
+                        "invalid host name, ip, or username. Skipping!"
                     )
                     continue
                 try:

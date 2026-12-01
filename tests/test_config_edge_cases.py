@@ -534,3 +534,56 @@ def test_toml_dotted_table_hint_and_quoted_name(tmp_path, capsys):
     assert len(hosts) == 1
     assert hosts[0][0] == "web.1"
     assert hosts[0][1] == "1.2.3.4"
+
+
+def test_config_rejects_control_chars_and_invalid_host_fields(
+    tmp_path, capsys
+) -> None:
+    """Reject control chars, whitespace, commas, and leading '@' in host fields."""
+    toml_file = tmp_path / "unsafe.toml"
+    toml_file.write_text(
+        "[good_domain_user]\n"
+        'ip = "2001:db8::1"\n'
+        'username = "alice@corp.example.com"\n'
+        "\n"
+        '["bad\\u001bname"]\n'
+        'ip = "10.0.0.1"\n'
+        'username = "admin"\n'
+        "\n"
+        "[bad_ip_marker]\n"
+        'ip = "@cert-authority"\n'
+        'username = "admin"\n'
+        "\n"
+        "[bad_ip_comma]\n"
+        'ip = "10.0.0.1,10.0.0.2"\n'
+        'username = "admin"\n'
+        "\n"
+        "[bad_ip_space]\n"
+        'ip = "10.0.0.1 extra"\n'
+        'username = "admin"\n'
+        "\n"
+        "[bad_user_space]\n"
+        'ip = "10.0.0.3"\n'
+        'username = "bad user"\n',
+        encoding="utf-8",
+    )
+    toml_hosts, _ = _get_hosts_from_toml(str(toml_file), None)
+    assert len(toml_hosts) == 1
+    assert toml_hosts[0][0] == "good_domain_user"
+    assert toml_hosts[0][1] == "2001:db8::1"
+    assert toml_hosts[0][3] == "alice@corp.example.com"
+
+    csv_file = tmp_path / "unsafe.csv"
+    csv_file.write_text(
+        "ok-host,10.0.0.9,22,bob@corp.example.com\n"
+        "bad\x1bhost,10.0.0.1,22,admin\n"
+        "bad-ip,@revoked,22,admin\n"
+        "bad-user,10.0.0.2,22,bad user\n",
+        encoding="utf-8",
+    )
+    csv_hosts, _ = _get_hosts_from_csv(str(csv_file), None)
+    assert len(csv_hosts) == 1
+    assert csv_hosts[0][0] == "ok-host"
+    assert csv_hosts[0][3] == "bob@corp.example.com"
+    captured = capsys.readouterr()
+    assert "invalid" in captured.out.lower()

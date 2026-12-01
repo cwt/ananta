@@ -359,7 +359,55 @@ class TestOverrides:
 
         content = kh.read_text(encoding="utf-8")
         assert hashed not in content
-        assert f"hashed-host ssh-ed25519 {blob_b}" in content
+        assert "hashed-host" not in content
+        assert f"ssh-ed25519 {blob_b}" in content
+        assert "|1|" in content
+        # Reloading from disk must still verify the re-hashed entry cleanly.
+        reloaded = HostKeyPolicy(known_hosts_path=kh)
+        assert (
+            reloaded.validate_key("hashed-host", "hashed-host", key_b) is True
+        )
+        assert (
+            reloaded.validate_key("hashed-host", "hashed-host", key_a) is False
+        )
+
+    async def test_known_hosts_permissions_and_symlink_preservation(
+        self, tmp_path, key_a, key_b
+    ):
+        """New ~/.ssh dir uses 0o700, known_hosts uses 0o600, and symlinks stay intact."""
+        import os
+        import stat
+
+        # 1. Brand-new parent directory + file created by TOFU
+        ssh_dir = tmp_path / "new_ssh"
+        kh = ssh_dir / "known_hosts"
+        policy = HostKeyPolicy(known_hosts_path=kh)
+        assert policy.validate_key("h1", "h1", key_a) is True
+        if os.name == "posix":
+            assert stat.S_IMODE(ssh_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(kh.stat().st_mode) == 0o600
+
+        # 2. Symlinked known_hosts stays a symlink and preserves target mode
+        dotfiles_dir = tmp_path / "dotfiles"
+        dotfiles_dir.mkdir()
+        real_kh = dotfiles_dir / "known_hosts"
+        real_kh.write_text(
+            f"sym-host {_openssh_blob(key_a)}\n", encoding="utf-8"
+        )
+        if os.name == "posix":
+            os.chmod(real_kh, 0o640)
+        link_kh = tmp_path / "linked_known_hosts"
+        link_kh.symlink_to(real_kh)
+
+        sym_policy = HostKeyPolicy(known_hosts_path=link_kh)
+        assert sym_policy.validate_key("sym-host", "sym-host", key_b) is False
+        sym_policy.apply_overrides()
+
+        assert link_kh.is_symlink()
+        assert link_kh.resolve() == real_kh.resolve()
+        assert _openssh_blob(key_b) in real_kh.read_text(encoding="utf-8")
+        if os.name == "posix":
+            assert stat.S_IMODE(real_kh.stat().st_mode) == 0o640
 
     async def test_override_pins_to_confirmed_key_and_rejects_third_key(
         self, known_hosts_file, key_a, key_b

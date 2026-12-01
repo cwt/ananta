@@ -243,6 +243,7 @@ class AnantaUrwidTUI:
         # Mandatory host-key verification shared across all connections.
         self.host_key_policy = HostKeyPolicy()
         self.mismatch_abort = False
+        self._reported_added_count = 0
         self._ansi_states: dict[str, _AnsiState] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._concurrency_semaphore: asyncio.Semaphore | None = None
@@ -595,6 +596,8 @@ class AnantaUrwidTUI:
 
         await asyncio.gather(*connect_tasks, return_exceptions=True)
 
+        self._report_added_keys()
+
         if self.host_key_policy.mismatches and not self.is_exiting:
             self.mismatch_abort = True
             self._report_mismatches()
@@ -603,6 +606,27 @@ class AnantaUrwidTUI:
         if self.initial_command and not self.is_exiting:
             self.input_field.set_edit_text(self.initial_command)
             self.process_command(self.initial_command)
+
+    def _report_added_keys(self) -> None:
+        """Surface newly trusted (TOFU) host keys and their fingerprints."""
+        new_keys = self.host_key_policy.added_keys[self._reported_added_count :]
+        if not new_keys or self.is_exiting:
+            return
+        self._reported_added_count = len(self.host_key_policy.added_keys)
+        self.add_output(
+            [
+                (
+                    "status_neutral",
+                    f"Added {len(new_keys)} new host key(s) to "
+                    f"{self.host_key_policy.path}:",
+                )
+            ]
+        )
+        for entry, fingerprint in new_keys:
+            safe_entry = sanitize_control_chars(entry).replace("\n", "")
+            self.add_output(
+                [("status_neutral", f"  - {safe_entry} ({fingerprint})")]
+            )
 
     def _report_mismatches(self) -> None:
         """Show a loud mismatch report and how to recover."""
@@ -639,6 +663,7 @@ class AnantaUrwidTUI:
             self.async_tasks.add(task)
             task.add_done_callback(self.async_tasks.discard)
         await asyncio.gather(*reconnect_tasks, return_exceptions=True)
+        self._report_added_keys()
         if self.host_key_policy.mismatches and not self.is_exiting:
             self.mismatch_abort = True
             self._report_mismatches()
@@ -1015,4 +1040,12 @@ class AnantaUrwidTUI:
                         not self.asyncio_loop.is_closed()
                     ):  # Check again before closing
                         self.asyncio_loop.close()
+            if self.host_key_policy.added_keys:
+                print(
+                    f"Added {len(self.host_key_policy.added_keys)} new host "
+                    f"key(s) to {self.host_key_policy.path}:"
+                )
+                for entry, fingerprint in self.host_key_policy.added_keys:
+                    safe_entry = sanitize_control_chars(entry).replace("\n", "")
+                    print(f"  - {safe_entry} ({fingerprint})")
             print("Ananta TUI has finished.")

@@ -12,18 +12,27 @@ custom ``SSHClient.validate_host_public_key`` hook (see ``make_client_factory``)
 """
 
 import base64
+import contextlib
 import functools
 import hashlib
 import hmac
 import os
+import stat
+import sys
 import tempfile
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import asyncssh
 
 from .output import sanitize_control_chars
+
+if sys.platform != "win32":
+    import fcntl
+else:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_KNOWN_HOSTS_PATH = Path("~/.ssh/known_hosts").expanduser()
 
@@ -64,6 +73,52 @@ def _hashed_match(line_name: str, hostname: str) -> bool:
     salt, expected = parsed
     digest = hmac.new(salt, hostname.encode(), hashlib.sha1).digest()
     return hmac.compare_digest(digest, expected)
+
+
+def _hash_hostname(hostname: str) -> str:
+    """Return an OpenSSH |1|salt|hash known_hosts entry name."""
+    salt = os.urandom(20)
+    digest = hmac.new(salt, hostname.encode("utf-8"), hashlib.sha1).digest()
+    b64_salt = base64.b64encode(salt).decode("ascii")
+    b64_digest = base64.b64encode(digest).decode("ascii")
+    return f"|1|{b64_salt}|{b64_digest}"
+
+
+def _open_private_file(path: str, flags: int) -> int:
+    """File opener ensuring newly created known_hosts files use mode 0o600."""
+    return os.open(path, flags, 0o600)
+
+
+@contextlib.contextmanager
+def _known_hosts_lock(target: Path) -> Iterator[None]:
+    """Acquire an advisory POSIX lock around known_hosts mutations."""
+    if fcntl is None or str(target) == os.devnull:
+        yield
+        return
+    lock_path = target.parent / f".{target.name}.lock"
+    fd: int | None = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 @functools.lru_cache(maxsize=4096)
@@ -339,11 +394,38 @@ class HostKeyPolicy:
         if persisted:
             self._added.append((entry, key.get_fingerprint()))
 
+    def _resolve_target_path(self) -> Path:
+        """Resolve symlink targets so atomic rewrites preserve symlinks."""
+        if self.path.is_symlink():
+            return self.path.resolve()
+        return self.path
+
+    @staticmethod
+    def _ensure_parent_dir(target: Path) -> None:
+        """Create missing parent directory (e.g. ~/.ssh) with mode 0o700."""
+        if str(target) == os.devnull:
+            return
+        parent = target.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name == "posix":
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
+
     def _append_to_file(self, line: str) -> bool:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            target = self._resolve_target_path()
+            self._ensure_parent_dir(target)
+            with _known_hosts_lock(target):
+                with open(
+                    target,
+                    "a",
+                    encoding="utf-8",
+                    opener=_open_private_file,
+                ) as fh:
+                    fh.write(line + "\n")
         except OSError:
             # Trust decision stands for this session even if persistence
             # fails, but do not report the key as added.
@@ -389,20 +471,31 @@ class HostKeyPolicy:
                 self._entries.setdefault(record.entry, [])
                 if record.new_blob not in self._entries[record.entry]:
                     self._entries[record.entry].append(record.new_blob)
-                self._remove_entry_from_lines(record.entry, mismatched_type)
-                new_line = f"{record.entry} {record.new_blob}"
+                was_hashed = self._remove_entry_from_lines(
+                    record.entry, mismatched_type
+                )
+                written_name = (
+                    _hash_hostname(record.entry) if was_hashed else record.entry
+                )
+                new_line = f"{written_name} {record.new_blob}"
                 self._file_lines.append(new_line)
-                self._line_index.append([record.entry])
+                self._line_index.append([written_name])
+                if was_hashed:
+                    self._entries.setdefault(written_name, [])
+                    if record.new_blob not in self._entries[written_name]:
+                        self._entries[written_name].append(record.new_blob)
+                    self._hashed_index.append((written_name, written_name))
             self._mismatches[:] = remaining_mismatches
             if applied_any:
                 self._rewrite_file()
 
     def _remove_entry_from_lines(
         self, entry: str, mismatched_type=None
-    ) -> None:
+    ) -> bool:
         aliases = _equivalent_entry_names(entry)
         kept_lines: list[str] = []
         kept_index: list[list[str]] = []
+        removed_hashed = False
         for line, names in zip(self._file_lines, self._line_index):
             matches_entry = False
             for name in names:
@@ -428,10 +521,12 @@ class HostKeyPolicy:
                 continue
             remaining: list[str] = []
             for n in names:
-                if n in aliases or (
-                    n.startswith("|1|")
-                    and any(_hashed_match(n, a) for a in aliases)
+                if n in aliases:
+                    continue
+                if n.startswith("|1|") and any(
+                    _hashed_match(n, a) for a in aliases
                 ):
+                    removed_hashed = True
                     continue
                 remaining.append(n)
             if not remaining:
@@ -451,24 +546,35 @@ class HostKeyPolicy:
             for name in names
             if name.startswith("|1|")
         ]
+        return removed_hashed
 
     def _rewrite_file(self) -> None:
         content = "".join(line + "\n" for line in self._file_lines)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=".known_hosts."
-        )
-        try:
-            with os.fdopen(
-                fd, "w", encoding="utf-8", errors="surrogateescape"
-            ) as fh:
-                fh.write(content)
-            os.replace(tmp_path, self.path)
-        except OSError:
+        target = self._resolve_target_path()
+        self._ensure_parent_dir(target)
+        with _known_hosts_lock(target):
+            existing_mode = 0o600
+            if os.name == "posix" and target.exists():
+                try:
+                    existing_mode = stat.S_IMODE(target.stat().st_mode)
+                except OSError:
+                    existing_mode = 0o600
+            fd, tmp_path = tempfile.mkstemp(
+                dir=str(target.parent), prefix=".known_hosts."
+            )
             try:
-                os.unlink(tmp_path)
+                with os.fdopen(
+                    fd, "w", encoding="utf-8", errors="surrogateescape"
+                ) as fh:
+                    fh.write(content)
+                if os.name == "posix":
+                    os.chmod(tmp_path, existing_mode)
+                os.replace(tmp_path, target)
             except OSError:
-                pass
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _fp_of_blob(blob: str) -> str:

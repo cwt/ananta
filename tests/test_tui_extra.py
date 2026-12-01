@@ -337,6 +337,43 @@ async def test_tui_bounded_queue_completes_without_queuefull_deadlock(
     assert mock_tui.output_walker.append.call_count >= 10
 
 
+@pytest.mark.asyncio
+async def test_tui_reports_tofu_added_keys_in_pane_and_on_exit(
+    mock_tui,
+) -> None:
+    """TOFU-added host keys must be shown in the TUI pane and printed on exit."""
+    mock_tui.host_key_policy._added.append(("new-host", "SHA256:TOFUFPR"))
+    mock_tui.output_walker.append.reset_mock()
+
+    with patch.object(mock_tui, "connect_host", new_callable=AsyncMock):
+        await mock_tui.connect_all_hosts()
+
+    texts = [
+        str(call.args[0].get_text())
+        for call in mock_tui.output_walker.append.call_args_list
+    ]
+    assert any("Added 1 new host key(s)" in t for t in texts)
+    assert any("new-host (SHA256:TOFUFPR)" in t for t in texts)
+
+    # Calling again without additional keys must not duplicate the pane report.
+    before = mock_tui.output_walker.append.call_count
+    mock_tui._report_added_keys()
+    assert mock_tui.output_walker.append.call_count == before
+
+    # Post-exit summary printed to stdout on TUI exit.
+    with (
+        patch("ananta.tui.urwid.AsyncioEventLoop"),
+        patch("ananta.tui.AnantaMainLoop"),
+        patch("builtins.print") as mock_print,
+    ):
+        mock_tui.run()
+    printed = " ".join(
+        str(call.args[0]) for call in mock_print.call_args_list if call.args
+    )
+    assert "Added 1 new host key(s)" in printed
+    assert "new-host (SHA256:TOFUFPR)" in printed
+
+
 @patch("ananta.tui.urwid.AsyncioEventLoop")
 @patch("ananta.tui.AnantaMainLoop")
 def test_run_method_exceptions(mock_main_loop, mock_event_loop, mock_tui):
