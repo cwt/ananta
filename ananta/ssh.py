@@ -75,6 +75,20 @@ def _get_host_ssh_config(
         return None
 
 
+def _has_configured_rekey_seconds(
+    host_ssh_config: SSHConfig | None,
+) -> bool:
+    """Return True if ~/.ssh/config sets an explicit RekeyLimit time interval."""
+    if not host_ssh_config:
+        return False
+    rekey_limit = host_ssh_config.get("RekeyLimit")
+    return (
+        isinstance(rekey_limit, tuple)
+        and len(rekey_limit) >= 2
+        and rekey_limit[1] != ()
+    )
+
+
 def _strong_kex_algs() -> list[str]:
     """Return software-fast KEX algorithms supported by the active asyncssh runtime."""
     supported = {raw.decode("ascii") for raw in get_kex_algs()}
@@ -194,6 +208,10 @@ async def retry_connect(
                 connect_kwargs["ignore_encrypted"] = has_agent
             else:
                 connect_kwargs["ignore_encrypted"] = True
+            if not _has_configured_rekey_seconds(host_ssh_config):
+                # Match OpenSSH's default (RekeyLimit default none) so idle TUI
+                # sessions do not trigger synchronized hourly asymmetric rekeys.
+                connect_kwargs["rekey_seconds"] = None
             return await asyncio.wait_for(
                 asyncssh.connect(**connect_kwargs),  # type: ignore[arg-type]
                 timeout=timeout,

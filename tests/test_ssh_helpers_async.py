@@ -480,6 +480,7 @@ async def test_retry_connect_algorithm_preferences(
     assert kwargs["gss_delegate_creds"] is False
     assert kwargs["ignore_encrypted"] is True
     assert "agent_identities" not in kwargs
+    assert kwargs["rekey_seconds"] is None
     from ananta.ssh import _strong_mac_algs
 
     assert kwargs["encryption_algs"] == [
@@ -501,9 +502,12 @@ async def test_retry_connect_algorithm_preferences(
         mac_algs=kwargs["mac_algs"],
         signature_algs=kwargs["signature_algs"],
         server_host_key_algs=kwargs["server_host_key_algs"],
+        rekey_seconds=kwargs["rekey_seconds"],
     )
     assert opts.encryption_algs[0] == b"chacha20-poly1305@openssh.com"
     assert opts.mac_algs[0] == kwargs["mac_algs"][0].encode("ascii")
+    assert opts.rekey_seconds is None
+    assert opts.rekey_bytes == 1073741824
     assert b"curve25519-sha256" in opts.kex_algs
     assert b"diffie-hellman-group14-sha1" not in opts.kex_algs
     assert b"ssh-rsa" not in opts.signature_algs
@@ -718,3 +722,63 @@ async def test_mac_algs_runtime_filtering_and_ssh_config_override(
         )
     assert "encryption_algs" not in mock_connect.call_args.kwargs
     assert "mac_algs" not in mock_connect.call_args.kwargs
+
+
+async def test_rekey_seconds_disabled_unless_configured_in_ssh_config(
+    host_key_policy: HostKeyPolicy,
+) -> None:
+    """Disable idle hourly rekeying unless ~/.ssh/config sets a RekeyLimit timer."""
+
+    def make_cfg(rekey_limit: object) -> MagicMock:
+        def fake_get(key: str, default: object = None) -> object:
+            if key == "RekeyLimit":
+                return rekey_limit
+            return default
+
+        cfg = MagicMock()
+        cfg.get.side_effect = fake_get
+        return cfg
+
+    # Size-only RekeyLimit still disables the idle timer
+    with (
+        patch(
+            "ananta.ssh._get_host_ssh_config",
+            return_value=make_cfg(("512m", ())),
+        ),
+        patch(
+            "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+        ) as mock_connect,
+    ):
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+    assert mock_connect.call_args.kwargs["rekey_seconds"] is None
+
+    # Explicit RekeyLimit time value in ~/.ssh/config is respected
+    with (
+        patch(
+            "ananta.ssh._get_host_ssh_config",
+            return_value=make_cfg(("512m", "30m")),
+        ),
+        patch(
+            "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+        ) as mock_connect,
+    ):
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+    assert "rekey_seconds" not in mock_connect.call_args.kwargs
