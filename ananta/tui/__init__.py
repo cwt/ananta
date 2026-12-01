@@ -200,6 +200,8 @@ _THEME_PALETTE_FOREGROUNDS: dict[str, tuple[str, str]] = {
 
 DEFAULT_MAX_OUTPUT_LINES = 5000
 DEFAULT_TRIM_OUTPUT_LINES = 500
+DEFAULT_CONCURRENCY = 64
+DEFAULT_OUTPUT_QUEUE_SIZE = 256
 
 
 class AnantaUrwidTUI:
@@ -243,6 +245,7 @@ class AnantaUrwidTUI:
         self.mismatch_abort = False
         self._ansi_states: dict[str, _AnsiState] = {}
         self._host_locks: dict[str, asyncio.Lock] = {}
+        self._concurrency_semaphore: asyncio.Semaphore | None = None
         self._host_attr_names: dict[str, str] = {}
         self._taken_attr_names: set[str] = set()
         self._host_prompts: dict[str, list[tuple[str, str]]] = {}
@@ -505,6 +508,12 @@ class AnantaUrwidTUI:
             # Allow later output events to reschedule a clean redraw.
             self.draw_screen_handle = None
 
+    def _get_concurrency_semaphore(self) -> asyncio.Semaphore:
+        """Return the shared semaphore bounding concurrent SSH operations."""
+        if self._concurrency_semaphore is None:
+            self._concurrency_semaphore = asyncio.Semaphore(DEFAULT_CONCURRENCY)
+        return self._concurrency_semaphore
+
     async def connect_host(
         self,
         host_name: str,
@@ -525,16 +534,17 @@ class AnantaUrwidTUI:
         self.add_output(prompt + [("status_neutral", "Connecting...")])
 
         try:
-            conn = await establish_ssh_connection(
-                ip,
-                port,
-                user,
-                key,
-                self.default_key,
-                timeout,
-                retries,
-                policy=self.host_key_policy,
-            )
+            async with self._get_concurrency_semaphore():
+                conn = await establish_ssh_connection(
+                    ip,
+                    port,
+                    user,
+                    key,
+                    self.default_key,
+                    timeout,
+                    retries,
+                    policy=self.host_key_policy,
+                )
         except HostKeyChangedError as e:
             self.connections[host_name] = None
             self.add_output(
@@ -725,7 +735,8 @@ class AnantaUrwidTUI:
     ) -> None:
         """Run a command on a specific host and stream the output."""
         async with self._get_host_lock(host_name):
-            await self._run_command_on_host_locked(host_name, conn, command)
+            async with self._get_concurrency_semaphore():
+                await self._run_command_on_host_locked(host_name, conn, command)
 
     async def _run_command_on_host_locked(
         self,
@@ -746,26 +757,43 @@ class AnantaUrwidTUI:
             cols, self.max_name_length, extra_margin=1
         )  # Decrease 1 column for the scrollbar.
 
-        output_queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-        stream_task = asyncio.create_task(
-            stream_command_output(
-                conn, command, remote_width, output_queue, color=True
-            )
+        output_queue: asyncio.Queue[str | None] = asyncio.Queue(
+            maxsize=DEFAULT_OUTPUT_QUEUE_SIZE
         )
-        self.async_tasks.add(stream_task)
 
-        def done_cb(task):
-            self.async_tasks.discard(task)
+        sentinel_sent = False
+
+        async def _run_stream() -> None:
+            nonlocal sentinel_sent
+            cancelled = False
             try:
-                exc = task.exception()
-                if exc:
-                    output_queue.put_nowait(
+                await stream_command_output(
+                    conn, command, remote_width, output_queue, color=True
+                )
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            except Exception as exc:
+                if not self.is_exiting:
+                    await output_queue.put(
                         f"Cmd error: {type(exc).__name__} {exc}"
                     )
-            except asyncio.CancelledError:
-                pass
-            output_queue.put_nowait(None)
+            finally:
+                if not cancelled and not self.is_exiting:
+                    await asyncio.sleep(0)
+                    await output_queue.put(None)
+                    sentinel_sent = True
+
+        stream_task = asyncio.create_task(_run_stream())
+        self.async_tasks.add(stream_task)
+
+        def done_cb(task: asyncio.Task[None]) -> None:
+            self.async_tasks.discard(task)
+            if not sentinel_sent and not self.is_exiting:
+                try:
+                    output_queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
 
         stream_task.add_done_callback(done_cb)
 
@@ -777,6 +805,8 @@ class AnantaUrwidTUI:
                     max_size=10 * 1024 * 1024, mode="w+", encoding="utf-8"
                 ) as buf:
                     while not self.is_exiting:
+                        if output_queue.empty() and stream_task.done():
+                            break
                         line_data = await output_queue.get()
                         if line_data is None:
                             break
@@ -792,6 +822,8 @@ class AnantaUrwidTUI:
                         )
             else:
                 while not self.is_exiting:
+                    if output_queue.empty() and stream_task.done():
+                        break
                     line_data = await output_queue.get()
                     if line_data is None:
                         break

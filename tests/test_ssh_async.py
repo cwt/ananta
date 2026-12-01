@@ -331,9 +331,8 @@ async def test_execute_closes_connection_separate_output(mock_establish_conn):
     mock_establish_conn.return_value = mock_conn
 
     with patch(
-        "ananta.ssh.execute_command", new_callable=AsyncMock
-    ) as mock_exec_cmd:
-        mock_exec_cmd.return_value = "command output"
+        "ananta.ssh.stream_command_output", new_callable=AsyncMock
+    ) as mock_stream:
         output_queue = AsyncMock(spec=asyncio.Queue)
 
         await execute(
@@ -353,6 +352,8 @@ async def test_execute_closes_connection_separate_output(mock_establish_conn):
             2,
         )
 
+        # Verify separate_output streams directly instead of buffering via conn.run()
+        mock_stream.assert_awaited_once()
         # Verify connection was closed
         mock_conn.close.assert_called_once()
         mock_conn.wait_closed.assert_awaited_once()
@@ -401,10 +402,7 @@ async def test_execute_handles_connection_close_timeout(mock_establish_conn):
     mock_conn.wait_closed = AsyncMock(side_effect=asyncio.TimeoutError())
     mock_establish_conn.return_value = mock_conn
 
-    with patch(
-        "ananta.ssh.execute_command", new_callable=AsyncMock
-    ) as mock_exec_cmd:
-        mock_exec_cmd.return_value = "command output"
+    with patch("ananta.ssh.stream_command_output", new_callable=AsyncMock):
         output_queue = AsyncMock(spec=asyncio.Queue)
 
         # Should not raise, should handle timeout gracefully
@@ -439,10 +437,7 @@ async def test_execute_skips_close_if_already_closed(mock_establish_conn):
     mock_conn.close = MagicMock()
     mock_establish_conn.return_value = mock_conn
 
-    with patch(
-        "ananta.ssh.execute_command", new_callable=AsyncMock
-    ) as mock_exec_cmd:
-        mock_exec_cmd.return_value = "command output"
+    with patch("ananta.ssh.stream_command_output", new_callable=AsyncMock):
         output_queue = AsyncMock(spec=asyncio.Queue)
 
         await execute(

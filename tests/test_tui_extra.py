@@ -313,6 +313,30 @@ def test_add_output_sanitizes_list_form_markup(mock_tui):
     assert "plaintext" in rendered_text
 
 
+@pytest.mark.asyncio
+async def test_tui_bounded_queue_completes_without_queuefull_deadlock(
+    mock_tui, monkeypatch
+):
+    """TUI streaming must not raise QueueFull or deadlock when queue fills."""
+    monkeypatch.setattr("ananta.tui.DEFAULT_OUTPUT_QUEUE_SIZE", 2)
+    mock_tui.asyncio_loop = asyncio.get_running_loop()
+    mock_tui.separate_output = False
+    mock_conn = AsyncMock()
+
+    async def fake_stream(conn, command, remote_width, output_queue, color):
+        assert output_queue.maxsize == 2
+        for i in range(10):
+            await output_queue.put(f"line-{i}\n")
+
+    with patch("ananta.tui.stream_command_output", side_effect=fake_stream):
+        await asyncio.wait_for(
+            mock_tui.run_command_on_host("host1", mock_conn, "cmd"),
+            timeout=2.0,
+        )
+
+    assert mock_tui.output_walker.append.call_count >= 10
+
+
 @patch("ananta.tui.urwid.AsyncioEventLoop")
 @patch("ananta.tui.AnantaMainLoop")
 def test_run_method_exceptions(mock_main_loop, mock_event_loop, mock_tui):

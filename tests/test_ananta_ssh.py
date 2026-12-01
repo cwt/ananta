@@ -175,3 +175,54 @@ async def test_close_ssh_connection_handles_none_and_already_closed():
     await _close_ssh_connection(mock_conn)
     mock_conn.close.assert_not_called()
     mock_conn.wait_closed.assert_not_called()
+
+
+class _ChunkedReader:
+    """Async reader simulating SSHReader.read(n) for bounded stream tests."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+        self.read_sizes = []
+
+    async def read(self, n):
+        self.read_sizes.append(n)
+        if not self._chunks:
+            return ""
+        return self._chunks.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_stream_command_output_bounded_chunk_and_overlong_lines() -> None:
+    """Streams with .read(n) split lines and flush overlong newline-free output."""
+    from ananta.ssh import _MAX_STREAM_LINE_LENGTH, _STREAM_READ_CHUNK_SIZE
+
+    long_run = "x" * (_MAX_STREAM_LINE_LENGTH + 100)
+    reader = _ChunkedReader(
+        [
+            b"caf\xc3",
+            b"\xa9\n\n",
+            long_run,
+            b"\x80bad",
+            "tail",
+        ]
+    )
+    mock_process = AsyncMock()
+    mock_process.stdout = reader
+    mock_process.exit_status = 0
+    mock_conn = AsyncMock()
+    mock_conn.create_process.return_value = mock_process
+
+    output_queue: asyncio.Queue[str | None] = asyncio.Queue()
+    await stream_command_output(mock_conn, "cmd", 80, output_queue, True)
+
+    items = []
+    while not output_queue.empty():
+        items.append(await output_queue.get())
+
+    assert all(size == _STREAM_READ_CHUNK_SIZE for size in reader.read_sizes)
+    assert items[0] == "café\n"
+    assert items[1] == "\n"
+    assert items[2] == "x" * _MAX_STREAM_LINE_LENGTH
+    assert items[3] == "x" * 100
+    assert items[4] is not None and "cannot be decoded" in items[4]
+    assert items[5] == "tail"

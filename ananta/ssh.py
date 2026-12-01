@@ -1,5 +1,7 @@
 import asyncio
+import codecs
 import os
+from collections.abc import AsyncIterator
 
 import asyncssh
 from asyncssh.kex import get_default_kex_algs
@@ -17,6 +19,8 @@ from . import LINES, UNSPECIFIED_KEY_PATH
 
 _DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
 _DISALLOWED_KEX_ALGS = frozenset({"rsa2048-sha256"})
+_STREAM_READ_CHUNK_SIZE = 8192
+_MAX_STREAM_LINE_LENGTH = 65536
 
 
 def _strong_kex_algs() -> list[str]:
@@ -295,6 +299,103 @@ async def execute_command(
     return output
 
 
+async def _iter_bounded_stream_lines(
+    stdout: object,
+    chunk_size: int = _STREAM_READ_CHUNK_SIZE,
+    max_line_length: int = _MAX_STREAM_LINE_LENGTH,
+) -> AsyncIterator[str]:
+    """Yield lines from an SSH stream using bounded reads and line buffers.
+
+    Streams that expose an async ``read(n)`` method (such as asyncssh's
+    ``SSHReader``) are read in bounded chunks so remote output lacking
+    newlines cannot exhaust memory. Fallback async iterables (e.g. test
+    doubles) are also chunked when individual lines exceed ``max_line_length``.
+    """
+    read_method = getattr(stdout, "read", None)
+    if callable(read_method):
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        buffer = ""
+        while True:
+            chunk = await read_method(chunk_size)
+            if not chunk:
+                break
+            if isinstance(chunk, bytes):
+                try:
+                    text = decoder.decode(chunk, final=False)
+                except UnicodeDecodeError as error:
+                    decoder.reset()
+                    if buffer:
+                        yield buffer
+                        buffer = ""
+                    yield (
+                        f"Host returns line with bytes that cannot be "
+                        f"decoded: {error}"
+                    )
+                    continue
+            elif isinstance(chunk, str):
+                text = chunk
+            else:
+                yield f"Host returns unprintable line: {repr(chunk)}"
+                continue
+
+            buffer += text
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                if len(line) > max_line_length:
+                    for offset in range(0, len(line), max_line_length):
+                        piece = line[offset : offset + max_line_length]
+                        if offset + max_line_length >= len(line):
+                            yield piece + "\n"
+                        else:
+                            yield piece
+                else:
+                    yield line + "\n"
+
+            while len(buffer) >= max_line_length:
+                yield buffer[:max_line_length]
+                buffer = buffer[max_line_length:]
+
+        try:
+            tail = decoder.decode(b"", final=True)
+        except UnicodeDecodeError as error:
+            if buffer:
+                yield buffer
+                buffer = ""
+            yield (
+                f"Host returns line with bytes that cannot be decoded: {error}"
+            )
+            tail = ""
+        buffer += tail
+        while len(buffer) > max_line_length:
+            yield buffer[:max_line_length]
+            buffer = buffer[max_line_length:]
+        if buffer:
+            yield buffer
+        return
+
+    async for line in stdout:  # type: ignore[attr-defined]
+        if isinstance(line, bytes):
+            try:
+                decoded = line.decode("utf-8")
+            except UnicodeDecodeError as error:
+                yield (
+                    f"Host returns line with bytes that cannot be "
+                    f"decoded: {error}"
+                )
+                continue
+        elif isinstance(line, str):
+            decoded = line
+        else:
+            yield f"Host returns unprintable line: {repr(line)}"
+            continue
+
+        if len(decoded) > max_line_length:
+            for offset in range(0, len(decoded), max_line_length):
+                yield decoded[offset : offset + max_line_length]
+        else:
+            yield decoded
+
+
 async def stream_command_output(
     conn: asyncssh.SSHClientConnection,
     ssh_command: str,
@@ -312,21 +413,8 @@ async def stream_command_output(
             stderr=asyncssh.STDOUT,
             env={},
         )
-        async for line in process.stdout:  # type: bytes | str
-            # Put output into the host's output queue
-            if isinstance(line, bytes):
-                try:
-                    await output_queue.put(line.decode("utf-8"))
-                except UnicodeDecodeError as error:
-                    await output_queue.put(
-                        f"Host returns line with bytes that cannot be decoded: {error}"
-                    )
-            elif isinstance(line, str):
-                await output_queue.put(line)
-            else:
-                await output_queue.put(
-                    f"Host returns unprintable line: {repr(line)}"
-                )
+        async for line in _iter_bounded_stream_lines(process.stdout):
+            await output_queue.put(line)
     except asyncssh.Error as error:
         await output_queue.put(f"Error executing command: {error}")
     finally:
@@ -394,17 +482,13 @@ async def execute(
                 max_retries,
                 policy,
             )
-        if separate_output:
-            output = await execute_command(
-                conn, ssh_command, remote_width, color
-            )
-            # Put the output into the host's output queue
-            await output_queue.put(output)
-        else:
-            # Stream the output to the host's output queue
-            await stream_command_output(
-                conn, ssh_command, remote_width, output_queue, color
-            )
+        # Stream output in both interleaved and separate-output modes so
+        # print_output's SpooledTemporaryFile receives bounded chunks instead
+        # of materializing the full command output in RAM.
+        del separate_output
+        await stream_command_output(
+            conn, ssh_command, remote_width, output_queue, color
+        )
     except ConnectionError as error:
         await output_queue.put(f"Error connecting to {host_name}: {error}")
     except ValueError as error:

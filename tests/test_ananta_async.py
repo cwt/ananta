@@ -643,3 +643,81 @@ async def test_open_connection_sets_keepalive():
         )
     assert result is mock_conn
     mock_conn.set_keepalive.assert_called_once_with(interval=30, count_max=3)
+
+
+@pytest.mark.asyncio
+async def test_main_enforces_concurrency_limit_and_bounded_queues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """main() must create bounded output queues and cap concurrent handshakes."""
+    from ananta.ananta import DEFAULT_OUTPUT_QUEUE_SIZE
+    from ananta.host_keys import HostKeyPolicy
+
+    monkeypatch.setattr("ananta.ananta.DEFAULT_CONCURRENCY", 2)
+    kh = tmp_path / "known_hosts"
+    policy = HostKeyPolicy(known_hosts_path=kh)
+
+    def mock_create_policy(**_kwargs):
+        return policy
+
+    monkeypatch.setattr("ananta.ananta._create_policy", mock_create_policy)
+
+    hosts_data = [
+        (f"h{i}", f"192.0.2.{i}", 22, "u", "#", 5.0, 0) for i in range(1, 7)
+    ]
+    monkeypatch.setattr(
+        "ananta.ananta.get_hosts", MagicMock(return_value=(hosts_data, 2))
+    )
+
+    active = {"now": 0, "peak": 0}
+    seen_maxsizes: list[int] = []
+
+    async def fake_establish(*_args, **_kwargs):
+        active["now"] += 1
+        active["peak"] = max(active["peak"], active["now"])
+        await asyncio.sleep(0.01)
+        active["now"] -= 1
+        conn = MagicMock()
+        conn.is_closed.return_value = True
+        return conn
+
+    async def fake_execute(
+        host_name,
+        ip_address,
+        ssh_port,
+        username,
+        key_path,
+        ssh_command,
+        max_name_length,
+        local_display_width,
+        separate_output,
+        default_key,
+        output_queue,
+        color,
+        timeout,
+        retries,
+        conn=None,
+    ):
+        seen_maxsizes.append(output_queue.maxsize)
+        await output_queue.put(None)
+
+    monkeypatch.setattr(
+        "ananta.ananta.establish_ssh_connection", fake_establish
+    )
+    monkeypatch.setattr("ananta.ananta.execute", fake_execute)
+    monkeypatch.setattr("ananta.ananta.print_output", AsyncMock())
+
+    await main(
+        host_file="hosts.csv",
+        ssh_command="uptime",
+        local_display_width=80,
+        separate_output=False,
+        allow_empty_line=False,
+        allow_cursor_control=False,
+        default_key=None,
+        color=False,
+        host_tags=None,
+    )
+
+    assert active["peak"] <= 2
+    assert seen_maxsizes == [DEFAULT_OUTPUT_QUEUE_SIZE] * 6

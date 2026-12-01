@@ -9,7 +9,9 @@ import asyncio
 import os
 import shlex
 import sys
+from collections.abc import Awaitable
 from types import ModuleType
+from typing import TypeVar
 
 import asyncssh
 
@@ -56,6 +58,19 @@ def _load_loop_module() -> ModuleType | None:
 
 
 uvloop = _load_loop_module()
+
+DEFAULT_CONCURRENCY = 64
+DEFAULT_OUTPUT_QUEUE_SIZE = 256
+
+_ResultT = TypeVar("_ResultT")
+
+
+async def _run_with_semaphore(
+    semaphore: asyncio.Semaphore, coro: Awaitable[_ResultT]
+) -> _ResultT:
+    """Await a coroutine while holding a concurrency semaphore slot."""
+    async with semaphore:
+        return await coro
 
 
 def _create_policy() -> HostKeyPolicy:
@@ -152,10 +167,12 @@ async def main(  # This is the non-TUI main function
         print("No hosts found to execute the command on.")
         return
 
-    # Dictionary to hold separate output queues for each host
+    # Dictionary to hold bounded per-host output queues for backpressure
     output_queues: dict[str, asyncio.Queue[str | None]] = {
-        host_name: asyncio.Queue() for host_name, *_ in hosts_to_execute
+        host_name: asyncio.Queue(maxsize=DEFAULT_OUTPUT_QUEUE_SIZE)
+        for host_name, *_ in hosts_to_execute
     }
+    concurrency_semaphore = asyncio.Semaphore(DEFAULT_CONCURRENCY)
 
     # Create a lock for synchronizing output printing
     print_lock = asyncio.Lock()
@@ -181,11 +198,14 @@ async def main(  # This is the non-TUI main function
     # ---- Phase 1: pre-flight connect + host-key verification -------------
     connect_results = await asyncio.gather(
         *[
-            _open_connection(
-                host_details,
-                default_key,
-                output_queues[host_details[0]],
-                policy,
+            _run_with_semaphore(
+                concurrency_semaphore,
+                _open_connection(
+                    host_details,
+                    default_key,
+                    output_queues[host_details[0]],
+                    policy,
+                ),
             )
             for host_details in hosts_to_execute
         ],
@@ -220,11 +240,14 @@ async def main(  # This is the non-TUI main function
             ]
             retry_results = await asyncio.gather(
                 *[
-                    _open_connection(
-                        host_details,
-                        default_key,
-                        output_queues[host_details[0]],
-                        policy,
+                    _run_with_semaphore(
+                        concurrency_semaphore,
+                        _open_connection(
+                            host_details,
+                            default_key,
+                            output_queues[host_details[0]],
+                            policy,
+                        ),
                     )
                     for host_details in retry_hosts
                 ],
@@ -276,22 +299,25 @@ async def main(  # This is the non-TUI main function
 
     # Create a task for each connected host to execute the SSH command
     exec_tasks = [
-        execute(
-            host_name,
-            ip_address,
-            ssh_port,
-            username,
-            key_path,
-            ssh_command,
-            max_name_length,
-            local_display_width,
-            separate_output,
-            default_key,
-            output_queues[host_name],  # Pass the queue here
-            color,
-            timeout,
-            retries,
-            conn=connections[host_name],
+        _run_with_semaphore(
+            concurrency_semaphore,
+            execute(
+                host_name,
+                ip_address,
+                ssh_port,
+                username,
+                key_path,
+                ssh_command,
+                max_name_length,
+                local_display_width,
+                separate_output,
+                default_key,
+                output_queues[host_name],  # Pass the queue here
+                color,
+                timeout,
+                retries,
+                conn=connections[host_name],
+            ),
         )
         for host_name, ip_address, ssh_port, username, key_path, timeout, retries in hosts_to_execute
         if host_name in connections
