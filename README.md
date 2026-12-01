@@ -19,7 +19,7 @@ Initially, this project was named Hydra, referencing the many-headed serpent in 
 - Concurrent execution of commands across multiple remote hosts
 - Mandatory SSH host-key verification against `~/.ssh/known_hosts` (unknown hosts are trusted on first use and reported; key changes abort the batch before anything runs)
 - Flexible host list configuration in **TOML** or **CSV** format
-- SSH authentication with public key support
+- SSH authentication with public key and `ssh-agent` support
 - Lightweight and user-friendly command-line interface
 - Interactive Text User Interface (TUI) for real-time command execution and output viewing
 - Color-coded output for easy host differentiation
@@ -92,7 +92,7 @@ tags = ["ubuntu", "db"]
 
 - **[default] Section**:
   - Optional section to set default values for `port`, `username`, `key_path`, `tags`, `timeout`, and `retries`.
-  - `key_path` can be `#` to use the default SSH key which can be specified via `-k` or common keys in `~/.ssh/`.
+  - `key_path` can be `#` to use the default SSH key specified via `-k`, common keys in `~/.ssh/` (`id_ed25519`, `id_rsa`, `id_ecdsa`), or keys loaded in `ssh-agent` (`SSH_AUTH_SOCK`).
   - Fields not specified in a host section will use these defaults (except `ip`, which is required).
   - `tags`: Default tags applied to all hosts, appended to host-specific tags.
   - `timeout`: Default SSH connection timeout in seconds (default: 5.0).
@@ -135,7 +135,7 @@ host-4,10.0.0.4,22,user,#,ubuntu:db
   - `ip`: IP address or resolvable hostname
   - `port`: SSH port number
   - `username`: SSH username
-  - `key_path`: Path to SSH private key, or `#` to use the default key (via `-k` or common keys in `~/.ssh/`)
+  - `key_path`: Path to SSH private key, or `#` to use the default key (via `-k`, common keys in `~/.ssh/`, or `ssh-agent` via `SSH_AUTH_SOCK`)
   - `tags`: Optional tags, separated by colons (e.g., `web:db`)
 - **Tags**: Used for filtering hosts with the `-t` option (e.g., `-t web,db`).
 
@@ -213,11 +213,13 @@ $ ananta --tui -t web,db hosts.toml "df -h"
 - Requires the `urwid` library, automatically installed with `pip install ananta`.
 - The TUI mode streams output in real-time for interleaved display or waits for complete output with `-s` (separate output).
 - Cursor control codes are stripped to ensure proper rendering in the TUI.
-- Host keys are verified on connect just like non-TUI mode. A key change
-  aborts the batch with a loud report — no commands run until resolved.
-  Type `override` to accept the new keys and reconnect, or `exit` to quit.
-  Alternatively, remove/replace the entry in `~/.ssh/known_hosts` yourself,
-  or use non-TUI mode with `--override-mismatched-keys`.
+- Host keys are verified on connect just like non-TUI mode. Newly trusted
+  (TOFU) host keys and fingerprints are shown in the TUI pane and summarized
+  again on exit. `@revoked` keys are always refused and cannot be overridden.
+  A key change aborts the batch with a loud report — no commands run until
+  resolved. Type `override` to accept the new keys and reconnect, or `exit` to
+  quit. Alternatively, remove/replace the entry in `~/.ssh/known_hosts`
+  yourself, or use non-TUI mode with `--override-mismatched-keys`.
 
 ### Options
 
@@ -242,7 +244,10 @@ before running any command:
 
 - **Known key, matches** — connects normally.
 - **Unknown host** — trusted on first use: the key is appended to your
-  `known_hosts` file and a fingerprint summary is printed when the session ends.
+  `known_hosts` file and a fingerprint summary is reported (at the end of CLI
+  sessions, and both in-pane and on exit in TUI mode).
+- **Revoked key (`@revoked`)** — always refused without retries and cannot be
+  overridden.
 - **Key changed since last connection** — that host is refused (no retries),
   the whole batch is aborted *before any command executes* (exit code 3),
   and both the recorded and presented fingerprints are shown. This protects
@@ -251,7 +256,8 @@ before running any command:
 
 After verifying a key change out-of-band (server rebuild, etc.), you can
 accept it by re-running with `--override-mismatched-keys` and typing
-`CONFIRM` at the prompt.
+`CONFIRM` at the prompt. Reconnects after override remain pinned strictly to
+the confirmed key; a different key on reconnect aborts the batch again.
 
 **First run against new hosts:**
 
