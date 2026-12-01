@@ -18,8 +18,9 @@ def fake_expanduser(path: str) -> str:
 # Use patch to mock os.path.exists and os.path.expanduser
 @patch("ananta.ssh.os.path.exists")
 @patch("ananta.ssh.os.path.expanduser", side_effect=fake_expanduser)
-def test_get_ssh_keys(mock_expanduser, mock_exists):
+def test_get_ssh_keys(mock_expanduser, mock_exists, monkeypatch):
     """Tests the logic for selecting SSH keys."""
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
 
     # --- Scenario 1: Specific key path provided ---
     assert get_ssh_keys(
@@ -114,3 +115,9 @@ def test_get_ssh_keys(mock_expanduser, mock_exists):
     mock_exists.side_effect = exists_side_effect_ed25519  # Find ed25519 again
     assert get_ssh_keys(None, None) == expected_keys_ed25519
     assert get_ssh_keys("", None) == expected_keys_ed25519
+
+    # --- Scenario 5: no keys on disk, but SSH_AUTH_SOCK is set (agent-only) ---
+    mock_exists.reset_mock()
+    mock_exists.side_effect = exists_none
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    assert get_ssh_keys("#", None) == []

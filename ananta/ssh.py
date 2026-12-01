@@ -41,6 +41,22 @@ def _strong_sig_algs() -> list[str]:
     return algs
 
 
+def _resolve_agent_identities(client_keys: list[str]) -> list[str]:
+    """Return identity paths for scoping ssh-agent to configured keys.
+
+    Prefers sibling ``.pub`` files when present so legacy PEM-encrypted
+    private keys can still restrict agent auth without needing decryption.
+    """
+    identities: list[str] = []
+    for key_path in client_keys:
+        pub_path = f"{key_path}.pub"
+        if os.path.exists(pub_path):
+            identities.append(pub_path)
+        else:
+            identities.append(key_path)
+    return identities
+
+
 async def retry_connect(
     ip_address: str,
     ssh_port: int,
@@ -49,6 +65,8 @@ async def retry_connect(
     timeout: float,
     max_retries: int,
     policy: HostKeyPolicy,
+    *,
+    restrict_agent_identities: bool = False,
 ) -> asyncssh.SSHClientConnection:
     """Attempt to establish an SSH connection with retries.
 
@@ -86,10 +104,11 @@ async def retry_connect(
         preferred_algs = policy.server_host_key_algs(entry, ip_address) or []
     except Exception:
         preferred_algs = []
+    has_agent = bool(os.environ.get("SSH_AUTH_SOCK"))
     server_host_key_algs = preferred_algs or default_sig_algs
     for attempt in range(max_retries + 1):
         try:
-            connect_kwargs = dict(
+            connect_kwargs: dict[str, object] = dict(
                 host=ip_address,
                 port=ssh_port,
                 username=username,
@@ -100,13 +119,28 @@ async def retry_connect(
                 known_hosts=os.devnull,
                 x509_trusted_certs=None,
                 x509_trusted_cert_paths=[],
+                agent_forwarding=False,
+                x11_forwarding=False,
+                password_auth=False,
+                kbdint_auth=False,
+                host_based_auth=False,
+                gss_auth=False,
+                gss_kex=False,
+                gss_delegate_creds=False,
                 compression_algs=None,
                 client_factory=make_client_factory(policy, entry, ip_address),
                 server_host_key_algs=server_host_key_algs,
                 **algorithm_options,
             )
+            if restrict_agent_identities and client_keys:
+                connect_kwargs["agent_identities"] = _resolve_agent_identities(
+                    client_keys
+                )
+                connect_kwargs["ignore_encrypted"] = has_agent
+            else:
+                connect_kwargs["ignore_encrypted"] = True
             return await asyncio.wait_for(
-                asyncssh.connect(**connect_kwargs),
+                asyncssh.connect(**connect_kwargs),  # type: ignore[arg-type]
                 timeout=timeout,
             )
         except asyncio.TimeoutError as error:
@@ -158,6 +192,8 @@ def get_ssh_keys(key_path: str | None, default_key: str | None) -> list[str]:
     # Try to find the available ssh key
     available_keys = [key for key in common_keys if os.path.exists(key)]
     if not available_keys:
+        if os.environ.get("SSH_AUTH_SOCK"):
+            return []
         raise ConnectionError(
             "No SSH keys found in ~/.ssh/ and no key specified"
         )
@@ -187,6 +223,9 @@ async def establish_ssh_connection(
 ) -> asyncssh.SSHClientConnection:
     """Establish an SSH connection to the remote host."""
     client_keys = get_ssh_keys(key_path, default_key)
+    explicit_key = bool(
+        (key_path and key_path != UNSPECIFIED_KEY_PATH) or default_key
+    )
     if policy is None:
         # Direct/test-use fallback only; application entry points always
         # supply a session-wide policy so every connection is verified.
@@ -200,6 +239,7 @@ async def establish_ssh_connection(
         timeout,
         max_retries,
         policy,
+        restrict_agent_identities=explicit_key,
     )
 
 

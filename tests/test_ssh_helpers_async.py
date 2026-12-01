@@ -443,6 +443,16 @@ async def test_retry_connect_algorithm_preferences(
     )
     assert kwargs["x509_trusted_certs"] is None
     assert kwargs["x509_trusted_cert_paths"] == []
+    assert kwargs["agent_forwarding"] is False
+    assert kwargs["x11_forwarding"] is False
+    assert kwargs["password_auth"] is False
+    assert kwargs["kbdint_auth"] is False
+    assert kwargs["host_based_auth"] is False
+    assert kwargs["gss_auth"] is False
+    assert kwargs["gss_kex"] is False
+    assert kwargs["gss_delegate_creds"] is False
+    assert kwargs["ignore_encrypted"] is True
+    assert "agent_identities" not in kwargs
     assert kwargs["encryption_algs"] == [
         "chacha20-poly1305@openssh.com",
         "aes128-gcm@openssh.com",
@@ -471,3 +481,57 @@ async def test_retry_connect_algorithm_preferences(
     assert b"diffie-hellman-group14-sha1" not in opts.kex_algs
     assert b"ssh-rsa" not in opts.signature_algs
     assert b"ssh-dss" not in opts.signature_algs
+
+
+async def test_explicit_key_scopes_agent_identities_and_handles_encrypted(
+    host_key_policy: HostKeyPolicy, tmp_path, monkeypatch
+) -> None:
+    """Explicit key restricts ssh-agent identities and ignores encrypted on-disk keys with agent."""
+    from ananta.ssh import establish_ssh_connection
+
+    key_file = tmp_path / "id_custom"
+    pub_file = tmp_path / "id_custom.pub"
+    key_file.write_text("dummy", encoding="utf-8")
+    pub_file.write_text("ssh-ed25519 AAAA", encoding="utf-8")
+
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/fake-agent.sock")
+    with patch(
+        "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+    ) as mock_connect:
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await establish_ssh_connection(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            key_path=str(key_file),
+            default_key=None,
+            timeout=1.0,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+
+    kwargs = mock_connect.call_args.kwargs
+    assert kwargs["agent_identities"] == [str(pub_file)]
+    assert kwargs["ignore_encrypted"] is True
+
+    # Without .pub and without SSH_AUTH_SOCK, falls back to key path & ignore_encrypted=False
+    pub_file.unlink()
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    with patch(
+        "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+    ) as mock_connect:
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await establish_ssh_connection(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            key_path="#",
+            default_key=str(key_file),
+            timeout=1.0,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+
+    kwargs2 = mock_connect.call_args.kwargs
+    assert kwargs2["agent_identities"] == [str(key_file)]
+    assert kwargs2["ignore_encrypted"] is False
