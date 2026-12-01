@@ -23,6 +23,8 @@ from pathlib import Path
 
 import asyncssh
 
+from .output import sanitize_control_chars
+
 DEFAULT_KNOWN_HOSTS_PATH = Path("~/.ssh/known_hosts").expanduser()
 
 # Marker-prefixed entries (@cert-authority/@revoked) are out of scope for v1.
@@ -492,8 +494,9 @@ def mismatch_report_lines(mismatches: list[MismatchRecord]) -> list[str]:
         "!! HOST KEY MISMATCH DETECTED - batch aborted, no commands executed."
     ]
     for record in mismatches:
+        safe_entry = sanitize_control_chars(record.entry).replace("\n", "")
         lines.append(
-            f"  {record.entry}: recorded {record.old_fingerprint} / "
+            f"  {safe_entry}: recorded {record.old_fingerprint} / "
             f"presented {record.new_fingerprint}"
         )
     return lines

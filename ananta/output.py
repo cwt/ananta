@@ -22,29 +22,81 @@ COLORS_CYCLE = make_color_cycle(COLORS)
 HOST_COLOR: dict[str, str] = {}  # Dictionary to store host colors
 
 # Patterns to match control and query ANSI codes
+# Strip C0 controls (except \t, \n, \r, ESC), DEL (0x7F), C1 controls (0x80-0x9F),
+# Unicode Bidi overrides/isolates, and DCS/APC/PM/SOS string sequences.
 _ANSI_CONTROL_SEQUENCES = re.compile(
-    r"(?:[\x00-\x08\x0B\x0C\x0E-\x1A\x1C-\x1F]"
+    r"(?:[\x00-\x08\x0B\x0C\x0E-\x1A\x1C-\x1F\x7F]"
     r"|[\x80-\x9F]"
-    r"|\x1bP[^\x1b]*(?:\x1b\\|$)"
-    r"|\x1b_[^\x1b]*(?:\x1b\\|$)"
-    r"|\x1b\^[^\x1b]*(?:\x1b\\|$))"
+    r"|[\u202a-\u202e\u2066-\u2069]"
+    r"|\x1b[P_\^X][^\x1b]*(?:\x1b\\|$))"
 )
 _OSC_CONTROL_SEQUENCES = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)", re.DOTALL
 )
+# Full ECMA-48 CSI grammar (including incomplete trailing CSI without final byte):
+# ESC [ + parameter bytes (0x30-0x3F) + intermediate bytes (0x20-0x2F) + optional final byte (0x40-0x7E)
+_CSI_OR_INCOMPLETE = re.compile(r"\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]?")
+_COMPLETE_CSI_FINAL = re.compile(r"[\x40-\x7e]\Z")
+_CLEAN_SGR_SEQUENCE = re.compile(r"\x1b\[[0-9;]*m\Z")
 _NON_SGR_CSI_SEQUENCES = re.compile(r"\x1b\[[0-9;?><=]*[A-Za-ln-z]")
-_SINGLE_ESC_SEQUENCES = re.compile(r"\x1b\x1b*[^[\x1b]|\x1b+$")
+_SINGLE_ESC_SEQUENCES = re.compile(r"\x1b+(?=\x1b\[)|\x1b+[^[\x1b]|\x1b+$")
 _TERMINAL_QUERY_SEQUENCES = re.compile(
-    r"\x1b\[[?0-9;]*n|"  # DSR / CPR (e.g. \x1b[6n, \x1b[5n)
-    r"\x1b\[[>?0-9;]*c|"  # DA (Device Attributes e.g. \x1b[c, \x1b[>c)
-    r"\x1b\[[>?0-9;]*q|"  # XTVERSION query
-    r"\x1b\[[0-9;]*t"  # Window title/size reports
+    r"\x1b\[[\x30-\x3f]*[ncqt]|"  # DSR/CPR, DA/DA2/DA3, XTVERSION, window reports
+    r"\x1b\[[\x30-\x3f]*[\x20-\x2f]+[\x40-\x7e]|"  # Intermediate-byte CSI (DECRQM, DECSTR, DECSCUSR, ...)
+    r"\x1b\[\?[\x30-\x3f]*[hl]|"  # DEC private mode toggles (?1049h, ?2004h, ?1000h, ...)
+    r"\x1b\[[\x30-\x3f]*[`@]|"  # HPA (`) and ICH (@)
+    r"\x1b\[[\x30-\x3f]*:[\x30-\x3f]*[\x40-\x7e]"  # Colon subparameter CSI
 )
 
 ansi_cursor_control = _NON_SGR_CSI_SEQUENCES
 
 # Pattern to match cursor movement to a specific column (\x1b[nG)
 ansi_cursor_move_to_column = re.compile(r"\x1b\[(\d+)?G")
+
+
+def _keep_clean_sgr_only(match: re.Match[str]) -> str:
+    """Keep only plain SGR sequences (ESC [ <digits/;> m); strip all other CSI."""
+    seq = match.group(0)
+    if _CLEAN_SGR_SEQUENCE.match(seq):
+        return seq
+    return ""
+
+
+def _filter_csi_for_cursor_control(match: re.Match[str]) -> str:
+    """Strip unsafe or incomplete CSI sequences in cursor-control (-c) mode."""
+    seq = match.group(0)
+    if not _COMPLETE_CSI_FINAL.search(seq):
+        return ""
+    if _TERMINAL_QUERY_SEQUENCES.fullmatch(seq):
+        return ""
+    return seq
+
+
+def strip_non_sgr_ansi(text: str) -> str:
+    """Strip OSC, C0/C1/DEL/Bidi controls, non-SGR/incomplete CSI, and lone ESC."""
+    if "\x1b" in text:
+        text = _OSC_CONTROL_SEQUENCES.sub("", text)
+    text = _ANSI_CONTROL_SEQUENCES.sub("", text)
+    if "\x1b" in text:
+        text = _CSI_OR_INCOMPLETE.sub(_keep_clean_sgr_only, text)
+    if "\x1b" in text:
+        text = _SINGLE_ESC_SEQUENCES.sub("", text)
+    return text
+
+
+def sanitize_control_chars(text: str) -> str:
+    """Strip all ANSI/CSI/OSC/ESC/C0/C1/DEL/Bidi sequences while keeping newlines."""
+    if "\x1b" in text:
+        text = _OSC_CONTROL_SEQUENCES.sub("", text)
+    text = _ANSI_CONTROL_SEQUENCES.sub("", text)
+    if "\x1b" in text:
+        text = _CSI_OR_INCOMPLETE.sub("", text)
+    if "\x1b" in text:
+        text = _SINGLE_ESC_SEQUENCES.sub("", text)
+    if "\r" in text:
+        text = text.replace("\r", "")
+    return text
+
 
 PROMPT_EXTRA_WIDTH = (
     3  # Formatting characters around host name: '[' + host + '] '
@@ -66,11 +118,8 @@ def adjust_cursor_with_prompt(
     line: str, prompt: str, allow_cursor_control: bool, max_name_length: int
 ) -> str:
     """Adjust the cursor control codes to display correctly with Ananta prompt."""
-    if "\x1b" in line:
-        line = _OSC_CONTROL_SEQUENCES.sub("", line)
-    line = _ANSI_CONTROL_SEQUENCES.sub("", line)
-
     if not allow_cursor_control:
+        line = strip_non_sgr_ansi(line)
         if "\r" in line:
             parts = line.split("\r")
             for part in reversed(parts):
@@ -79,11 +128,11 @@ def adjust_cursor_with_prompt(
                     break
             else:
                 line = ""
-        if "\x1b" in line:
-            line = _NON_SGR_CSI_SEQUENCES.sub("", line)
-        if "\x1b" in line:
-            line = _SINGLE_ESC_SEQUENCES.sub("", line)
         return line.rstrip()
+
+    if "\x1b" in line:
+        line = _OSC_CONTROL_SEQUENCES.sub("", line)
+    line = _ANSI_CONTROL_SEQUENCES.sub("", line)
 
     if "\r" in line:
         line = line.rstrip("\r").replace("\r", f"\r{prompt}")
@@ -91,7 +140,7 @@ def adjust_cursor_with_prompt(
     if "\x1b" not in line:
         return line.rstrip()
 
-    line = _TERMINAL_QUERY_SEQUENCES.sub("", line)
+    line = _CSI_OR_INCOMPLETE.sub(_filter_csi_for_cursor_control, line)
     if "\x1b" in line:
         line = _SINGLE_ESC_SEQUENCES.sub("", line)
     # Adjust \x1b[nG to account for prompt length
@@ -124,9 +173,10 @@ def _get_host_color(host_name: str) -> str:
 
 def get_prompt(host_name: str, max_name_length: int, color: bool) -> str:
     """Generate a formatted prompt for displaying the host's name."""
+    safe_name = sanitize_control_chars(host_name).replace("\n", "")
     if color:
-        return f"{_get_host_color(host_name)}[{host_name.rjust(max_name_length)}]{RESET} "
-    return f"[{host_name.rjust(max_name_length)}] "
+        return f"{_get_host_color(host_name)}[{safe_name.rjust(max_name_length)}]{RESET} "
+    return f"[{safe_name.rjust(max_name_length)}] "
 
 
 def get_end_marker(host_name: str, remote_width: int, color: bool) -> str:

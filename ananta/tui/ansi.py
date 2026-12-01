@@ -81,12 +81,7 @@ class _AnsiState:
         return _build_attr_spec(self.fg, self.bg, styles_tuple)
 
 
-from ..output import (
-    _ANSI_CONTROL_SEQUENCES,
-    _NON_SGR_CSI_SEQUENCES,
-    _OSC_CONTROL_SEQUENCES,
-    _SINGLE_ESC_SEQUENCES,
-)
+from ..output import strip_non_sgr_ansi
 
 
 def _strip_ansi_control_sequences(text: str) -> str:
@@ -95,15 +90,7 @@ def _strip_ansi_control_sequences(text: str) -> str:
     Tabs are NOT handled here; they are expanded later on plain text segments.
     Importantly, \x1b (ESC) is NOT stripped by this function if it's part of an SGR.
     """
-    if "\x1b" in text:
-        text = _OSC_CONTROL_SEQUENCES.sub("", text)
-    text = _ANSI_CONTROL_SEQUENCES.sub("", text)
-    if "\x1b" in text:
-        text = _NON_SGR_CSI_SEQUENCES.sub("", text)
-    if "\x1b" in text:
-        # Strip lone ESC sequences such as ESC c (reset), ESC M,
-        # ESC 7/8 and ESC =/> while preserving CSI (ESC [) for SGR.
-        text = _SINGLE_ESC_SEQUENCES.sub("", text)
+    text = strip_non_sgr_ansi(text)
 
     if "\r" in text:
         line_ending = ""

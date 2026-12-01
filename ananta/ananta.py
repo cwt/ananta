@@ -25,6 +25,7 @@ from .output import (  # Used by non-TUI mode
     calculate_remote_width,
     get_end_marker,
     print_output,
+    sanitize_control_chars,
 )
 from .ssh import (  # Used by non-TUI mode
     _close_ssh_connection,
@@ -312,7 +313,8 @@ async def main(  # This is the non-TUI main function
             f"{policy.path}:"
         )
         for entry, fingerprint in policy.added_keys:
-            print(f"  - {entry} ({fingerprint})")
+            safe_entry = sanitize_control_chars(entry).replace("\n", "")
+            print(f"  - {safe_entry} ({fingerprint})")
 
     if not connections:
         print("Error: Could not connect to any host.")

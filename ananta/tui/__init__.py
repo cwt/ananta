@@ -19,7 +19,11 @@ from ..host_keys import (
     _host_entry_name,
     mismatch_report_lines,
 )
-from ..output import calculate_remote_width, make_color_cycle
+from ..output import (
+    calculate_remote_width,
+    make_color_cycle,
+    sanitize_control_chars,
+)
 from ..ssh import (
     _close_ssh_connection,
     enable_keepalive,
@@ -335,7 +339,8 @@ class AnantaUrwidTUI:
     ) -> list[tuple[str, str]]:
         if host_name not in self._host_prompts:
             attr_name = self._get_host_attr_name(host_name)
-            padded_host = host_name.rjust(max_name_length)
+            safe_name = sanitize_control_chars(host_name).replace("\n", "")
+            padded_host = safe_name.rjust(max_name_length)
             self._host_prompts[host_name] = [(attr_name, f"[{padded_host}] ")]
         return list(self._host_prompts[host_name])
 
@@ -402,6 +407,27 @@ class AnantaUrwidTUI:
                 texts.append(str(part))
         return " ".join(texts).lower()
 
+    @classmethod
+    def _sanitize_markup_parts(cls, parts: list[Any]) -> list[Any]:
+        """Strip terminal and bidi control characters from list-form markup."""
+        sanitized: list[Any] = []
+        for part in parts:
+            if isinstance(part, str):
+                sanitized.append(sanitize_control_chars(part))
+            elif isinstance(part, tuple) and len(part) == 2:
+                attr, content = part
+                if isinstance(content, str):
+                    sanitized.append((attr, sanitize_control_chars(content)))
+                elif isinstance(content, list):
+                    sanitized.append(
+                        (attr, cls._sanitize_markup_parts(content))
+                    )
+                else:
+                    sanitized.append(part)
+            else:
+                sanitized.append(part)
+        return sanitized
+
     def add_output(self, message_parts: list[Any] | str) -> None:
         """Add output to the display."""
         if self.is_exiting and not any(
@@ -424,7 +450,7 @@ class AnantaUrwidTUI:
         if isinstance(message_parts, str):
             processed_markup, _ = ansi_to_urwid_markup(message_parts)
         else:
-            processed_markup = message_parts
+            processed_markup = self._sanitize_markup_parts(message_parts)
 
         if (
             not processed_markup

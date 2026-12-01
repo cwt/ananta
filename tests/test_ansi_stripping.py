@@ -53,6 +53,24 @@ pytestmark = pytest.mark.tui
         ("hi\x1b=there", "hithere"),
         ("hi\x1b>there", "hithere"),
         ("hi\x1bEthere", "hithere"),
+        # Full ECMA-48 CSI coverage (HPA, ICH, colon subparams, intermediate bytes)
+        ("spoof\x1b[1`[trusted] OK", "spoof[trusted] OK"),
+        ("foo\x1b[5@bar", "foobar"),
+        ("foo\x1b[2:Jbar", "foobar"),
+        ("foo\x1b[4:3mbar", "foobar"),
+        ("foo\x1b[?12$pbar", "foobar"),
+        ("foo\x1b[!pbar", "foobar"),
+        ("foo\x1b[2 qbar", "foobar"),
+        # Incomplete trailing CSI and duplicate leading ESCs
+        ("foo\x1b[12", "foo"),
+        ("foo\x1b[12\x1b[31mred\x1b[0m", "foo\x1b[31mred\x1b[0m"),
+        ("foo\x1b\x1b[31mred\x1b[0m", "foo\x1b[31mred\x1b[0m"),
+        ("foo\x1b\x1b[", "foo"),
+        # DEL, SOS, and Unicode Bidi overrides/isolates
+        ("foo\x7fbar", "foobar"),
+        ("foo\x1bXsecret\x1b\\bar", "foobar"),
+        ("foo\u202ebar", "foobar"),
+        ("foo\u2066bar\u2069", "foobar"),
     ],
 )
 def test_strip_ansi_control_sequences(input_str, expected_output):

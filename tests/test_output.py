@@ -37,6 +37,16 @@ def test_get_prompt_no_color():
     assert prompt == "[    myhost] "  # Padded to max_name_length=10
 
 
+def test_get_prompt_strips_control_sequences():
+    """Host names containing escape or Bidi controls are sanitized."""
+    prompt = get_prompt("bad\x1b[1`\x1bc\u202ehost\x07\r", 10, color=False)
+    assert "\x1b" not in prompt
+    assert "\u202e" not in prompt
+    assert "\x07" not in prompt
+    assert "\r" not in prompt
+    assert "badhost" in prompt
+
+
 def test_get_prompt_with_color():
     """Tests prompt generation with color."""
     prompt = get_prompt("host-1", 8, color=True)
@@ -155,6 +165,18 @@ def test_get_host_color_cycles_all_colors_before_repeating():
         ("hi\x1bMthere", "hithere"),
         ("hi\x1b7there", "hithere"),
         ("hi\x1b=there", "hithere"),
+        # Full ECMA-48 CSI bypasses stripped in default mode
+        ("spoof\x1b[1`[trusted] OK", "spoof[trusted] OK"),
+        ("foo\x1b[5@bar", "foobar"),
+        ("foo\x1b[2:Jbar", "foobar"),
+        ("foo\x1b[?12$pbar", "foobar"),
+        ("foo\x1b[!pbar", "foobar"),
+        ("foo\x1b[2 qbar", "foobar"),
+        ("foo\x1b[=cbar", "foobar"),
+        ("foo\x1b[12", "foo"),
+        ("foo\x7fbar", "foobar"),
+        ("foo\u202ebar", "foobar"),
+        ("foo\u2066bar\u2069", "foobar"),
     ],
 )
 def test_adjust_cursor_no_control(line_input, expected_output_no_control):
@@ -199,6 +221,17 @@ def test_adjust_cursor_no_control(line_input, expected_output_no_control):
         ("Line with DSR \x1b[6n", "Line with DSR "),
         ("Line with DA \x1b[c", "Line with DA "),
         ("Line with DA2 \x1b[>c", "Line with DA2 "),
+        ("Line with DA3 \x1b[=c", "Line with DA3 "),
+        ("Line with DECRQM \x1b[?12$p", "Line with DECRQM "),
+        ("Line with DECSTR \x1b[!p", "Line with DECSTR "),
+        ("Line with DECSCUSR \x1b[2 q", "Line with DECSCUSR "),
+        ("Line with alt screen \x1b[?1049h", "Line with alt screen "),
+        ("Line with HPA \x1b[1`spoof", "Line with HPA spoof"),
+        ("Line with ICH \x1b[5@text", "Line with ICH text"),
+        ("Line with colon \x1b[2:Jtext", "Line with colon text"),
+        ("Line with incomplete \x1b[12", "Line with incomplete "),
+        ("Line with DEL \x7fhere", "Line with DEL here"),
+        ("Line with Bidi \u202ehere", "Line with Bidi here"),
         ("Line with OSC \x1b]0;Evil\x07", "Line with OSC "),
         ("Line with DCS \x1bPevil\x1b\\", "Line with DCS "),
         ("Line with bell \x07ring", "Line with bell ring"),

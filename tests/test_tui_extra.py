@@ -292,6 +292,27 @@ async def test_override_reaborts_if_reconnect_mismatches_again(mock_tui):
     mock_report.assert_called_once()
 
 
+def test_add_output_sanitizes_list_form_markup(mock_tui):
+    """List-form TUI markup (such as server error text) must strip controls."""
+    mock_tui.output_walker.append.reset_mock()
+    mock_tui.add_output(
+        [
+            ("status_error", "Connection failed: \x1b[?12$p\u202e\x07oops\r"),
+            ("body", ["nested\x1b[!p"]),
+            "plain\x1b[1`text",
+        ]
+    )
+    widget = mock_tui.output_walker.append.call_args[0][0]
+    rendered_text = widget.text
+    assert "\x1b" not in rendered_text
+    assert "\u202e" not in rendered_text
+    assert "\x07" not in rendered_text
+    assert "\r" not in rendered_text
+    assert "Connection failed: oops" in rendered_text
+    assert "nested" in rendered_text
+    assert "plaintext" in rendered_text
+
+
 @patch("ananta.tui.urwid.AsyncioEventLoop")
 @patch("ananta.tui.AnantaMainLoop")
 def test_run_method_exceptions(mock_main_loop, mock_event_loop, mock_tui):
