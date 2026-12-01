@@ -236,7 +236,10 @@ async def main(  # This is the non-TUI main function
                     await output_queues[host_details[0]].put(
                         f"Error connecting to {host_details[0]}: {result}"
                     )
-            proceed = True
+            if policy.mismatches:
+                _print_mismatch_report(policy.mismatches)
+            else:
+                proceed = True
         if not proceed:
             # Abort before a single command runs; exit code 3 marks a
             # security abort so scripts can distinguish it. Every host —

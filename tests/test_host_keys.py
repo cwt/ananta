@@ -361,6 +361,24 @@ class TestOverrides:
         assert hashed not in content
         assert f"hashed-host ssh-ed25519 {blob_b}" in content
 
+    async def test_override_pins_to_confirmed_key_and_rejects_third_key(
+        self, known_hosts_file, key_a, key_b
+    ):
+        """Post-override validation must accept only the confirmed key."""
+        key_c = asyncssh.generate_private_key("ssh-ed25519")
+        policy = HostKeyPolicy(known_hosts_path=known_hosts_file)
+        assert policy.validate_key("web-01", "web-01", key_b) is False
+        assert len(policy.mismatches) == 1
+
+        policy.apply_overrides()
+
+        assert policy.validate_key("web-01", "web-01", key_b) is True
+        assert not policy.mismatches
+        assert policy.validate_key("web-01", "web-01", key_c) is False
+        assert len(policy.mismatches) == 1
+        assert policy.mismatches[0].entry == "web-01"
+        assert policy.mismatches[0].new_blob == _openssh_blob(key_c)
+
 
 class TestClientFactory:
     async def test_factory_wires_validation_hook(self, tmp_path, key_a, key_b):

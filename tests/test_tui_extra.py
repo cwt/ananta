@@ -255,6 +255,43 @@ async def test_override_reconnects_mismatched_hosts(mock_tui):
         mock_connect.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_override_reaborts_if_reconnect_mismatches_again(mock_tui):
+    """A fresh mismatch during TUI override reconnect must re-engage abort."""
+    from ananta.host_keys import MismatchRecord
+
+    mock_tui.asyncio_loop = asyncio.get_running_loop()
+    mock_tui.input_field = MagicMock()
+    mock_tui.host_key_policy._mismatches.append(
+        MismatchRecord(
+            entry="10.0.0.1",
+            old_fingerprint="SHA256:OLD",
+            new_fingerprint="SHA256:NEW",
+            new_blob="ssh-ed25519 NEWBLOB",
+        )
+    )
+    mock_tui.mismatch_abort = True
+
+    async def fake_connect_host(*_args, **_kwargs):
+        mock_tui.host_key_policy._mismatches.append(
+            MismatchRecord(
+                entry="10.0.0.1",
+                old_fingerprint="SHA256:NEW",
+                new_fingerprint="SHA256:THIRD",
+                new_blob="ssh-ed25519 THIRDBLOB",
+            )
+        )
+
+    with (
+        patch.object(mock_tui, "connect_host", side_effect=fake_connect_host),
+        patch.object(mock_tui, "_report_mismatches") as mock_report,
+    ):
+        await mock_tui._override_and_reconnect()
+
+    assert mock_tui.mismatch_abort is True
+    mock_report.assert_called_once()
+
+
 @patch("ananta.tui.urwid.AsyncioEventLoop")
 @patch("ananta.tui.AnantaMainLoop")
 def test_run_method_exceptions(mock_main_loop, mock_event_loop, mock_tui):

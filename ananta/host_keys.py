@@ -115,7 +115,6 @@ class HostKeyPolicy:
         self._lock = threading.Lock()
         self._added: list[tuple[str, str]] = []  # (entry, fingerprint)
         self._mismatches: list[MismatchRecord] = []
-        self._overridden: set[str] = set()
         self._load_failed = False
 
         self._load_known_hosts()
@@ -224,8 +223,6 @@ class HostKeyPolicy:
         presented = self._blob(key)
         presented_type = presented.split(maxsplit=1)[0]
         with self._lock:
-            if entry in self._overridden:
-                return True
             recorded_blobs = self._find_recorded_blobs(entry, hostname)
             same_type = [
                 b
@@ -356,7 +353,6 @@ class HostKeyPolicy:
                 new_line = f"{record.entry} {record.new_blob}"
                 self._file_lines.append(new_line)
                 self._line_index.append([record.entry])
-                self._overridden.add(record.entry)
             self._mismatches.clear()
             self._rewrite_file()
 

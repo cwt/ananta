@@ -361,6 +361,94 @@ async def test_main_override_declined_aborts(monkeypatch, tmp_path):
     m["execute"].assert_not_called()
 
 
+async def test_main_override_aborts_if_reconnect_mismatches_again(
+    monkeypatch, tmp_path, capsys
+):
+    """A new host-key mismatch during post-override reconnect must abort."""
+    from ananta.host_keys import (
+        HostKeyChangedError,
+        HostKeyPolicy,
+        MismatchRecord,
+    )
+
+    kh = tmp_path / "known_hosts"
+    policy = HostKeyPolicy(known_hosts_path=kh)
+    attempts = {"count": 0}
+    ok_conn = MagicMock(name="conn")
+    ok_conn.is_closed.return_value = True
+
+    async def fake_establish(
+        ip, port, user, key_path, dflt, timeout, retries, pol
+    ):
+        if ip == "192.0.2.9":
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                pol.mismatches.append(
+                    MismatchRecord(
+                        entry=ip,
+                        old_fingerprint="SHA256:KEY_A",
+                        new_fingerprint="SHA256:KEY_B",
+                        new_blob="ssh-ed25519 KEYB",
+                    )
+                )
+            else:
+                pol.mismatches.append(
+                    MismatchRecord(
+                        entry=ip,
+                        old_fingerprint="SHA256:KEY_B",
+                        new_fingerprint="SHA256:KEY_C",
+                        new_blob="ssh-ed25519 KEYC",
+                    )
+                )
+            raise HostKeyChangedError(f"HOST KEY MISMATCH for {ip}")
+        return ok_conn
+
+    def mock_create_policy(**_kwargs):
+        return policy
+
+    monkeypatch.setattr("ananta.ananta._create_policy", mock_create_policy)
+    monkeypatch.setattr(
+        "ananta.ananta.establish_ssh_connection",
+        AsyncMock(side_effect=fake_establish),
+    )
+    hosts = [
+        ("web-01", "192.0.2.1", 22, "u", "#", 5.0, 2),
+        ("bad-01", "192.0.2.9", 22, "u", "#", 5.0, 2),
+    ]
+    monkeypatch.setattr(
+        "ananta.ananta.get_hosts", MagicMock(return_value=(hosts, 6))
+    )
+    monkeypatch.setattr("ananta.ananta.print_output", AsyncMock())
+    execute_mock = AsyncMock()
+    monkeypatch.setattr("ananta.ananta.execute", execute_mock)
+    monkeypatch.setattr(
+        "ananta.ananta.asyncio.Queue",
+        MagicMock(side_effect=[AsyncMock(), AsyncMock()]),
+    )
+
+    with (
+        patch("builtins.input", return_value="CONFIRM"),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        await main(
+            host_file="hosts.csv",
+            ssh_command="uptime",
+            local_display_width=100,
+            separate_output=False,
+            allow_empty_line=False,
+            allow_cursor_control=False,
+            default_key=None,
+            color=False,
+            host_tags=None,
+            override_mismatched_keys=True,
+        )
+
+    assert excinfo.value.code == 3
+    execute_mock.assert_not_called()
+    out = capsys.readouterr().out
+    assert "SHA256:KEY_C" in out
+
+
 async def test_main_reports_added_keys_after_session(
     monkeypatch, tmp_path, capsys
 ):

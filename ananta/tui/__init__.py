@@ -603,6 +603,9 @@ class AnantaUrwidTUI:
             self.async_tasks.add(task)
             task.add_done_callback(self.async_tasks.discard)
         await asyncio.gather(*reconnect_tasks, return_exceptions=True)
+        if self.host_key_policy.mismatches and not self.is_exiting:
+            self.mismatch_abort = True
+            self._report_mismatches()
 
     def process_command(self, command: str) -> None:
         """Process a command entered in the input field."""
