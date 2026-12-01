@@ -88,9 +88,9 @@ async def test_retry_connect_success_after_one_retry_timeout(host_key_policy):
         )
 
         assert mock_connect.call_count == 2  # Called twice (initial + 1 retry)
-        mock_sleep.assert_called_once_with(
-            1
-        )  # Ensure sleep was called between retries
+        mock_sleep.assert_called_once()
+        delay = mock_sleep.call_args.args[0]
+        assert 1.1 <= delay <= 1.5
         assert conn == mock_connection_object
 
 
@@ -290,7 +290,8 @@ async def test_retry_connect_key_exchange_failure_then_fails_again(
             assert "ssh-rsa" not in call.kwargs["server_host_key_algs"]
             assert "ssh-dss" not in call.kwargs["server_host_key_algs"]
 
-        mock_sleep.assert_called_once_with(1)
+        mock_sleep.assert_called_once()
+        assert 1.1 <= mock_sleep.call_args.args[0] <= 1.5
 
 
 async def test_retry_connect_key_exchange_failure_then_success(host_key_policy):
@@ -329,7 +330,8 @@ async def test_retry_connect_key_exchange_failure_then_success(host_key_policy):
 
         assert conn == mock_successful_connection
         assert mock_connect.call_count == 2
-        mock_sleep.assert_called_once_with(1)
+        mock_sleep.assert_called_once()
+        assert 1.1 <= mock_sleep.call_args.args[0] <= 1.5
 
         first_call_kwargs = mock_connect.call_args_list[0].kwargs
         second_call_kwargs = mock_connect.call_args_list[1].kwargs
@@ -540,3 +542,33 @@ async def test_explicit_key_scopes_agent_identities_and_handles_encrypted(
     kwargs2 = mock_connect.call_args.kwargs
     assert kwargs2["agent_identities"] == [str(key_file)]
     assert kwargs2["ignore_encrypted"] is False
+
+
+async def test_retry_connect_exponential_backoff_with_jitter(
+    host_key_policy: HostKeyPolicy,
+) -> None:
+    """Retry delays increase exponentially with bounded jitter across attempts."""
+    with (
+        patch(
+            "ananta.ssh.asyncssh.connect",
+            new_callable=AsyncMock,
+            side_effect=asyncio.TimeoutError("slow"),
+        ),
+        patch("ananta.ssh.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        pytest.raises(ConnectionError),
+    ):
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=3,
+            policy=host_key_policy,
+        )
+
+    delays = [call.args[0] for call in mock_sleep.call_args_list]
+    assert len(delays) == 3
+    assert 1.1 <= delays[0] <= 1.5
+    assert 1.6 <= delays[1] <= 2.0
+    assert 2.35 <= delays[2] <= 2.75

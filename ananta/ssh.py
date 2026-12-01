@@ -1,6 +1,7 @@
 import asyncio
 import codecs
 import os
+import random
 from collections.abc import AsyncIterator
 
 import asyncssh
@@ -36,6 +37,11 @@ def _strong_kex_algs() -> list[str]:
 def _strong_sig_algs() -> list[str]:
     """Return software-fast, SHA-2/Ed25519 signature algorithms supported at runtime."""
     return get_preferred_sig_algs()
+
+
+def _retry_delay(attempt: int) -> float:
+    """Compute exponential backoff with jitter for connection retries."""
+    return float(1.5**attempt) + random.uniform(0.1, 0.5)
 
 
 def _resolve_agent_identities(client_keys: list[str]) -> list[str]:
@@ -145,7 +151,7 @@ async def retry_connect(
             # OSError subclass and would otherwise be caught below.
             last_error = error
             if attempt < max_retries:
-                await asyncio.sleep(1)
+                await asyncio.sleep(_retry_delay(attempt))
         except (asyncssh.Error, OSError) as error:
             last_error = error
             if any(m.entry == entry for m in policy.mismatches):
@@ -157,7 +163,7 @@ async def retry_connect(
                     f"HOST KEY MISMATCH for {ip_address}: refusing to connect"
                 ) from error
             if attempt < max_retries:
-                await asyncio.sleep(1)
+                await asyncio.sleep(_retry_delay(attempt))
     if isinstance(last_error, asyncio.TimeoutError):
         raise ConnectionError(
             f"Connection to {ip_address} timed out after {timeout}s"
