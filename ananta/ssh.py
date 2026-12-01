@@ -1,11 +1,14 @@
 import asyncio
 import codecs
+import getpass
 import os
 import random
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import asyncssh
-from asyncssh.kex import get_default_kex_algs
+from asyncssh.config import SSHClientConfig, SSHConfig
+from asyncssh.kex import get_kex_algs
 
 from ananta.host_keys import (
     HostKeyChangedError,
@@ -18,20 +21,53 @@ from ananta.output import calculate_remote_width, get_end_marker
 
 from . import LINES, UNSPECIFIED_KEY_PATH
 
-_DISALLOWED_KEX_ALGS = frozenset({"rsa2048-sha256"})
+# Software-fast KEX priority order for servers without crypto accelerators:
+# hybrid PQ X25519 and pure X25519 first, then NIST P-256/P-384 and DH group14
+# SHA-256, avoiding slow P-521, 4096-8192-bit DH groups, and legacy SHA-1 KEX.
+PREFERRED_KEX_ALGS: tuple[str, ...] = (
+    "mlkem768x25519-sha256",
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "mlkem768nistp256-sha256",
+    "ecdh-sha2-nistp384",
+    "diffie-hellman-group14-sha256",
+)
 _STREAM_READ_CHUNK_SIZE = 8192
 _MAX_STREAM_LINE_LENGTH = 65536
 
 
+def _get_host_ssh_config(
+    host: str, port: int, username: str
+) -> SSHConfig | None:
+    """Load per-host ~/.ssh/config directives if present and readable."""
+    default_config = Path("~", ".ssh", "config").expanduser()
+    if not os.access(default_config, os.R_OK):
+        return None
+    try:
+        local_user = getpass.getuser()
+    except Exception:
+        local_user = ""
+    try:
+        return SSHClientConfig.load(
+            None,
+            [default_config],
+            False,
+            False,
+            True,
+            local_user,
+            username,
+            host,
+            port,
+        )
+    except Exception:
+        return None
+
+
 def _strong_kex_algs() -> list[str]:
-    """Return asyncssh's default KEX algorithms minus SHA-1 and legacy RSA KEX."""
-    algs: list[str] = []
-    for raw_alg in get_default_kex_algs():
-        name = raw_alg.decode("ascii")
-        if name.endswith("-sha1") or name in _DISALLOWED_KEX_ALGS:
-            continue
-        algs.append(name)
-    return algs
+    """Return software-fast KEX algorithms supported by the active asyncssh runtime."""
+    supported = {raw.decode("ascii") for raw in get_kex_algs()}
+    return [alg for alg in PREFERRED_KEX_ALGS if alg in supported]
 
 
 def _strong_sig_algs() -> list[str]:
@@ -83,8 +119,8 @@ async def retry_connect(
     # Enforce strong KEX, MAC, and signature algorithms on every attempt so
     # pre-auth disconnects cannot downgrade negotiation to SHA-1/64-bit MACs.
     default_sig_algs = _strong_sig_algs()
+    host_ssh_config = _get_host_ssh_config(ip_address, ssh_port, username)
     algorithm_options: dict[str, list[str]] = {
-        "kex_algs": _strong_kex_algs(),
         "encryption_algs": [
             "chacha20-poly1305@openssh.com",
             "aes128-gcm@openssh.com",
@@ -100,6 +136,8 @@ async def retry_connect(
         ],
         "signature_algs": default_sig_algs,
     }
+    if not (host_ssh_config and host_ssh_config.get("KexAlgorithms")):
+        algorithm_options["kex_algs"] = _strong_kex_algs()
     entry = _host_entry_name(ip_address, ssh_port)
     # Prefer key types recorded for this host, as OpenSSH does for known
     # hosts, so the server cannot negotiate an unrecorded (downgrade) type.

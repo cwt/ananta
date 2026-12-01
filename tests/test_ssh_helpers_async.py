@@ -418,9 +418,12 @@ async def test_retry_connect_algorithm_preferences(
     host_key_policy: HostKeyPolicy,
 ) -> None:
     """Verify cipher/MAC/KEX/signature preferences and asyncssh option validity."""
-    with patch(
-        "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
-    ) as mock_connect:
+    with (
+        patch("ananta.ssh._get_host_ssh_config", return_value=None),
+        patch(
+            "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+        ) as mock_connect,
+    ):
         mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
 
         await retry_connect(
@@ -434,8 +437,16 @@ async def test_retry_connect_algorithm_preferences(
         )
 
     kwargs = mock_connect.call_args.kwargs
-    assert not any(alg.endswith("-sha1") for alg in kwargs["kex_algs"])
-    assert "rsa2048-sha256" not in kwargs["kex_algs"]
+    kex = kwargs["kex_algs"]
+    assert not any(alg.endswith("-sha1") for alg in kex)
+    assert "rsa2048-sha256" not in kex
+    assert "ecdh-sha2-nistp521" not in kex
+    assert "diffie-hellman-group16-sha512" not in kex
+    assert kex.index("curve25519-sha256") < kex.index("ecdh-sha2-nistp256")
+    assert kex.index("ecdh-sha2-nistp256") < kex.index("ecdh-sha2-nistp384")
+    assert kex.index("ecdh-sha2-nistp384") < kex.index(
+        "diffie-hellman-group14-sha256"
+    )
     assert "ssh-rsa" not in kwargs["signature_algs"]
     assert "ssh-dss" not in kwargs["signature_algs"]
     assert kwargs["signature_algs"][0] == "ssh-ed25519"
@@ -572,3 +583,52 @@ async def test_retry_connect_exponential_backoff_with_jitter(
     assert 1.1 <= delays[0] <= 1.5
     assert 1.6 <= delays[1] <= 2.0
     assert 2.35 <= delays[2] <= 2.75
+
+
+async def test_kex_algs_runtime_filtering_and_ssh_config_override(
+    host_key_policy: HostKeyPolicy,
+) -> None:
+    """Unavailable KEX algs (e.g. ML-KEM) are omitted; ~/.ssh/config KexAlgorithms wins."""
+    from ananta.ssh import _strong_kex_algs
+
+    # Simulate an OpenSSL / asyncssh build without ML-KEM support
+    with patch(
+        "ananta.ssh.get_kex_algs",
+        return_value=[
+            b"curve25519-sha256",
+            b"ecdh-sha2-nistp256",
+            b"diffie-hellman-group14-sha256",
+        ],
+    ):
+        filtered = _strong_kex_algs()
+    assert filtered == [
+        "curve25519-sha256",
+        "ecdh-sha2-nistp256",
+        "diffie-hellman-group14-sha256",
+    ]
+
+    # When ~/.ssh/config explicitly sets KexAlgorithms, retry_connect defers to it
+    def fake_get(key: str, default: object = None) -> object:
+        if key == "KexAlgorithms":
+            return "curve25519-sha256"
+        return default
+
+    fake_cfg = MagicMock()
+    fake_cfg.get.side_effect = fake_get
+    with (
+        patch("ananta.ssh._get_host_ssh_config", return_value=fake_cfg),
+        patch(
+            "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
+        ) as mock_connect,
+    ):
+        mock_connect.return_value = AsyncMock(spec=asyncssh.SSHClientConnection)
+        await retry_connect(
+            ip_address="10.0.0.1",
+            ssh_port=22,
+            username="user",
+            client_keys=["/key"],
+            timeout=0.1,
+            max_retries=0,
+            policy=host_key_policy,
+        )
+    assert "kex_algs" not in mock_connect.call_args.kwargs
