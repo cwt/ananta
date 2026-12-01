@@ -104,7 +104,9 @@ def test_get_ssh_keys(mock_expanduser, mock_exists):
     with pytest.raises(ConnectionError, match="No SSH keys found"):
         get_ssh_keys("#", None)
     mock_expanduser.assert_called_once_with("~/.ssh".replace("/", os.path.sep))
-    assert mock_exists.call_count == 4  # Checked all common keys
+    assert mock_exists.call_count == 3  # Checked ed25519, rsa, ecdsa (no dsa)
+    checked_paths = [c.args[0] for c in mock_exists.call_args_list]
+    assert not any(p.endswith("id_dsa") for p in checked_paths)
 
     # --- Scenario 4: key_path is None or empty string (should behave like '#') ---
     mock_exists.reset_mock()

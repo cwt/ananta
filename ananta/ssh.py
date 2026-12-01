@@ -2,6 +2,8 @@ import asyncio
 import os
 
 import asyncssh
+from asyncssh.kex import get_default_kex_algs
+from asyncssh.public_key import get_default_public_key_algs
 
 from ananta.host_keys import (
     HostKeyChangedError,
@@ -12,6 +14,31 @@ from ananta.host_keys import (
 from ananta.output import calculate_remote_width, get_end_marker
 
 from . import LINES, UNSPECIFIED_KEY_PATH
+
+_DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
+_DISALLOWED_KEX_ALGS = frozenset({"rsa2048-sha256"})
+
+
+def _strong_kex_algs() -> list[str]:
+    """Return asyncssh's default KEX algorithms minus SHA-1 and legacy RSA KEX."""
+    algs: list[str] = []
+    for raw_alg in get_default_kex_algs():
+        name = raw_alg.decode("ascii")
+        if name.endswith("-sha1") or name in _DISALLOWED_KEX_ALGS:
+            continue
+        algs.append(name)
+    return algs
+
+
+def _strong_sig_algs() -> list[str]:
+    """Return asyncssh's default public-key signature algorithms minus SHA-1/DSA."""
+    algs: list[str] = []
+    for raw_alg in get_default_public_key_algs():
+        name = raw_alg.decode("ascii")
+        if name in _DISALLOWED_SIG_ALGS:
+            continue
+        algs.append(name)
+    return algs
 
 
 async def retry_connect(
@@ -32,9 +59,11 @@ async def retry_connect(
     # Prefer ciphers that are fast in software on hosts without AES/CLMUL
     # hardware extensions (e.g. older RISC-V64 CPUs): ChaCha20-Poly1305 avoids
     # AES rounds and needs no separate MAC pass, followed by AES-GCM and CTR.
-    # Leave kex_algs unset so asyncssh keeps its PQ/X25519 defaults and honors
-    # ~/.ssh/config KexAlgorithms.
+    # Enforce strong KEX, MAC, and signature algorithms on every attempt so
+    # pre-auth disconnects cannot downgrade negotiation to SHA-1/64-bit MACs.
+    default_sig_algs = _strong_sig_algs()
     algorithm_options: dict[str, list[str]] = {
+        "kex_algs": _strong_kex_algs(),
         "encryption_algs": [
             "chacha20-poly1305@openssh.com",
             "aes128-gcm@openssh.com",
@@ -48,6 +77,7 @@ async def retry_connect(
             "hmac-sha2-256",
             "hmac-sha2-512",
         ],
+        "signature_algs": default_sig_algs,
     }
     entry = _host_entry_name(ip_address, ssh_port)
     # Prefer key types recorded for this host, as OpenSSH does for known
@@ -56,6 +86,7 @@ async def retry_connect(
         preferred_algs = policy.server_host_key_algs(entry, ip_address) or []
     except Exception:
         preferred_algs = []
+    server_host_key_algs = preferred_algs or default_sig_algs
     for attempt in range(max_retries + 1):
         try:
             connect_kwargs = dict(
@@ -69,10 +100,9 @@ async def retry_connect(
                 known_hosts=os.devnull,
                 compression_algs=None,
                 client_factory=make_client_factory(policy, entry, ip_address),
+                server_host_key_algs=server_host_key_algs,
                 **algorithm_options,
             )
-            if preferred_algs:
-                connect_kwargs["server_host_key_algs"] = preferred_algs
             return await asyncio.wait_for(
                 asyncssh.connect(**connect_kwargs),
                 timeout=timeout,
@@ -93,15 +123,8 @@ async def retry_connect(
                 raise HostKeyChangedError(
                     f"HOST KEY MISMATCH for {ip_address}: refusing to connect"
                 ) from error
-            _sleep = 1
-            if (
-                getattr(error, "code", None)
-                == asyncssh.DISC_KEY_EXCHANGE_FAILED
-            ):
-                algorithm_options = {}  # try again with all available algorithm
-                _sleep = 0  # no need to sleep as this is an error on our side
             if attempt < max_retries:
-                await asyncio.sleep(_sleep)
+                await asyncio.sleep(1)
     if isinstance(last_error, asyncio.TimeoutError):
         raise ConnectionError(
             f"Connection to {ip_address} timed out after {timeout}s"
@@ -128,7 +151,7 @@ def get_ssh_keys(key_path: str | None, default_key: str | None) -> list[str]:
     common_ssh_dir = os.path.expanduser(os.path.join("~", ".ssh"))
     common_keys = [
         os.path.join(common_ssh_dir, key)
-        for key in ["id_ed25519", "id_rsa", "id_ecdsa", "id_dsa"]
+        for key in ["id_ed25519", "id_rsa", "id_ecdsa"]
     ]
     # Try to find the available ssh key
     available_keys = [key for key in common_keys if os.path.exists(key)]

@@ -693,3 +693,20 @@ async def test_parse_hashed_name_and_caching():
     assert _parse_hashed_name("invalid") is None
     assert _parse_hashed_name("|1|invalid_b64==|short") is None
     assert _hashed_match("invalid", "host") is False
+
+
+async def test_server_host_key_algs_excludes_sha1_rsa(tmp_path):
+    """Recorded RSA host keys must offer SHA-2 signatures, never SHA-1 ssh-rsa."""
+    rsa_key = asyncssh.generate_private_key("ssh-rsa")
+    kh = tmp_path / "known_hosts"
+    kh.write_text(
+        f"rsa-host {_openssh_blob(rsa_key)}\n",
+        encoding="utf-8",
+    )
+    policy = HostKeyPolicy(known_hosts_path=kh)
+    algs = policy.server_host_key_algs("rsa-host", "rsa-host")
+    assert algs is not None
+    assert "rsa-sha2-256" in algs
+    assert "rsa-sha2-512" in algs
+    assert "ssh-rsa" not in algs
+    assert "ssh-dss" not in algs

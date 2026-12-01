@@ -29,6 +29,8 @@ DEFAULT_KNOWN_HOSTS_PATH = Path("~/.ssh/known_hosts").expanduser()
 
 # Marker-prefixed entries (@cert-authority/@revoked) are out of scope for v1.
 _MARKERS = ("@",)
+# Legacy SHA-1 / 1024-bit signature algorithms disallowed during negotiation.
+_DISALLOWED_SIG_ALGS = frozenset({"ssh-rsa", "ssh-dss"})
 
 
 def _host_entry_name(host: str, port: int) -> str:
@@ -460,8 +462,8 @@ class HostKeyPolicy:
         # asyncssh's server_host_key_algs expects signature algorithms, not
         # just key types. Mirror asyncssh's own known_hosts handling by
         # expanding each recorded key to its sig_algorithms (e.g. an RSA
-        # key yields rsa-sha2-256/512 in addition to ssh-rsa), so modern
-        # servers that disable SHA-1 RSA signatures still negotiate.
+        # key yields rsa-sha2-256/512) while excluding legacy SHA-1/DSA
+        # signature algorithms.
         algs: list[str] = []
         seen: set[str] = set()
         for blob in self._find_recorded_blobs(entry, hostname):
@@ -476,6 +478,8 @@ class HostKeyPolicy:
                     if isinstance(alg, (bytes, bytearray))
                     else str(alg)
                 )
+                if name in _DISALLOWED_SIG_ALGS:
+                    continue
                 if name not in seen:
                     seen.add(name)
                     algs.append(name)

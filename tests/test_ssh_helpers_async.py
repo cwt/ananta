@@ -226,14 +226,13 @@ async def test_retry_connect_succeeds_after_transient_os_error(host_key_policy):
 async def test_retry_connect_key_exchange_failure_then_fails_again(
     host_key_policy,
 ):
-    """Tests key exchange failure, retry with different algos, then another failure."""
+    """Key exchange failure must retry without downgrading algorithms."""
     with (
         patch(
             "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
         ) as mock_connect,
         patch("ananta.ssh.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
     ):
-        # Simulate key exchange failure, then another generic error
         key_exchange_error = asyncssh.Error(
             code=asyncssh.DISC_KEY_EXCHANGE_FAILED, reason="Key exchange failed"
         )
@@ -247,7 +246,7 @@ async def test_retry_connect_key_exchange_failure_then_fails_again(
             final_error,  # Error on the retry attempt
         ]
 
-        max_retries = 1  # Allow for one retry after the key exchange failure
+        max_retries = 1
 
         with pytest.raises(ConnectionError) as excinfo:
             await retry_connect(
@@ -265,33 +264,37 @@ async def test_retry_connect_key_exchange_failure_then_fails_again(
         )
         assert mock_connect.call_count == 2  # Initial attempt + 1 retry
 
-        # fmt: off
-        # Check algorithm options were changed
-        # First call uses specific algorithms
-        first_call_args, first_call_kwargs = mock_connect.call_args_list[0]  # noqa
-        assert "aes128-gcm@openssh.com" in first_call_kwargs.get(
-            "encryption_algs", []
+        first_call_kwargs = mock_connect.call_args_list[0].kwargs
+        second_call_kwargs = mock_connect.call_args_list[1].kwargs
+        assert (
+            first_call_kwargs["encryption_algs"]
+            == second_call_kwargs["encryption_algs"]
         )
-
-        # Second call should have empty algorithm options (to use all available)
-        second_call_args, second_call_kwargs = mock_connect.call_args_list[1]  # noqa
-        # fmt: on
+        assert first_call_kwargs["mac_algs"] == second_call_kwargs["mac_algs"]
+        assert first_call_kwargs["kex_algs"] == second_call_kwargs["kex_algs"]
         assert (
-            "encryption_algs" not in second_call_kwargs
-        )  # or second_call_kwargs.get("encryption_algs") is None
+            first_call_kwargs["signature_algs"]
+            == second_call_kwargs["signature_algs"]
+        )
         assert (
-            "mac_algs" not in second_call_kwargs
-        )  # or second_call_kwargs.get("mac_algs") is None
+            first_call_kwargs["server_host_key_algs"]
+            == second_call_kwargs["server_host_key_algs"]
+        )
+        for call in mock_connect.call_args_list:
+            macs = call.kwargs["mac_algs"]
+            assert not any("sha1" in m or "umac-64" in m for m in macs)
+            assert not any(k.endswith("-sha1") for k in call.kwargs["kex_algs"])
+            assert "rsa2048-sha256" not in call.kwargs["kex_algs"]
+            assert "ssh-rsa" not in call.kwargs["signature_algs"]
+            assert "ssh-dss" not in call.kwargs["signature_algs"]
+            assert "ssh-rsa" not in call.kwargs["server_host_key_algs"]
+            assert "ssh-dss" not in call.kwargs["server_host_key_algs"]
 
-        # Sleep should have been called with 0 for key exchange error, then 1 for the next error if it retried again
-        # In this case, it fails on the second attempt, so only one sleep for the key exchange error.
-        mock_sleep.assert_called_once_with(
-            0
-        )  # Sleep 0 after key exchange failure
+        mock_sleep.assert_called_once_with(1)
 
 
 async def test_retry_connect_key_exchange_failure_then_success(host_key_policy):
-    """Tests key exchange failure, then success on retry with different algos."""
+    """Key exchange failure retries with the same strong algorithms."""
     with (
         patch(
             "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
@@ -326,14 +329,15 @@ async def test_retry_connect_key_exchange_failure_then_success(host_key_policy):
 
         assert conn == mock_successful_connection
         assert mock_connect.call_count == 2
-        mock_sleep.assert_called_once_with(
-            0
-        )  # Sleep 0 after key exchange failure
+        mock_sleep.assert_called_once_with(1)
 
         first_call_kwargs = mock_connect.call_args_list[0].kwargs
-        assert "encryption_algs" in first_call_kwargs
         second_call_kwargs = mock_connect.call_args_list[1].kwargs
-        assert "encryption_algs" not in second_call_kwargs
+        assert (
+            first_call_kwargs["encryption_algs"]
+            == second_call_kwargs["encryption_algs"]
+        )
+        assert first_call_kwargs["mac_algs"] == second_call_kwargs["mac_algs"]
 
 
 async def test_retry_connect_no_retries_on_success(host_key_policy):
@@ -411,7 +415,7 @@ async def test_retry_connect_fails_immediately_if_no_retries_allowed_ssh_error(
 async def test_retry_connect_algorithm_preferences(
     host_key_policy: HostKeyPolicy,
 ) -> None:
-    """Verify cipher/MAC preferences, no kex_algs override, and asyncssh option validity."""
+    """Verify cipher/MAC/KEX/signature preferences and asyncssh option validity."""
     with patch(
         "ananta.ssh.asyncssh.connect", new_callable=AsyncMock
     ) as mock_connect:
@@ -428,7 +432,12 @@ async def test_retry_connect_algorithm_preferences(
         )
 
     kwargs = mock_connect.call_args.kwargs
-    assert "kex_algs" not in kwargs
+    assert not any(alg.endswith("-sha1") for alg in kwargs["kex_algs"])
+    assert "rsa2048-sha256" not in kwargs["kex_algs"]
+    assert "ssh-rsa" not in kwargs["signature_algs"]
+    assert "ssh-dss" not in kwargs["signature_algs"]
+    assert "ssh-rsa" not in kwargs["server_host_key_algs"]
+    assert "ssh-dss" not in kwargs["server_host_key_algs"]
     assert kwargs["encryption_algs"] == [
         "chacha20-poly1305@openssh.com",
         "aes128-gcm@openssh.com",
@@ -445,9 +454,15 @@ async def test_retry_connect_algorithm_preferences(
 
     opts = asyncssh.SSHClientConnectionOptions(
         config=None,
+        kex_algs=kwargs["kex_algs"],
         encryption_algs=kwargs["encryption_algs"],
         mac_algs=kwargs["mac_algs"],
+        signature_algs=kwargs["signature_algs"],
+        server_host_key_algs=kwargs["server_host_key_algs"],
     )
     assert opts.encryption_algs[0] == b"chacha20-poly1305@openssh.com"
     assert opts.mac_algs[0] == b"hmac-sha2-256-etm@openssh.com"
     assert b"curve25519-sha256" in opts.kex_algs
+    assert b"diffie-hellman-group14-sha1" not in opts.kex_algs
+    assert b"ssh-rsa" not in opts.signature_algs
+    assert b"ssh-dss" not in opts.signature_algs

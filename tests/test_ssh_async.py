@@ -467,7 +467,7 @@ async def test_execute_skips_close_if_already_closed(mock_establish_conn):
 
 
 async def test_retry_connect_uses_strong_macs_only(tmp_path) -> None:
-    """Connection attempts must not offer weak message authentication codes."""
+    """Connection attempts must never offer weak MACs, KEX, or SHA-1/DSA sigs."""
     from unittest.mock import AsyncMock, patch
 
     from ananta.host_keys import HostKeyPolicy
@@ -476,11 +476,13 @@ async def test_retry_connect_uses_strong_macs_only(tmp_path) -> None:
     kh = tmp_path / "known_hosts"
     kh.write_text("", encoding="utf-8")
     policy = HostKeyPolicy(known_hosts_path=kh)
-    seen: dict[str, Any] = {}
+    seen_calls: list[dict[str, Any]] = []
 
     async def fake_connect(**kwargs):
-        seen.update(kwargs)
-        raise asyncssh.Error(code=1, reason="fail")
+        seen_calls.append(dict(kwargs))
+        raise asyncssh.Error(
+            code=asyncssh.DISC_KEY_EXCHANGE_FAILED, reason="fail"
+        )
 
     with (
         patch("ananta.ssh.asyncssh.connect", side_effect=fake_connect),
@@ -493,8 +495,18 @@ async def test_retry_connect_uses_strong_macs_only(tmp_path) -> None:
             username="user",
             client_keys=["/key"],
             timeout=1,
-            max_retries=0,
+            max_retries=2,
             policy=policy,
         )
-    assert "hmac-sha1" not in seen.get("mac_algs", [])
-    assert "hmac-sha2-256" in seen.get("mac_algs", [])
+    assert len(seen_calls) == 3
+    for seen in seen_calls:
+        macs = seen.get("mac_algs", [])
+        assert "hmac-sha1" not in macs
+        assert "hmac-sha1-etm@openssh.com" not in macs
+        assert "umac-64-etm@openssh.com" not in macs
+        assert "hmac-sha2-256" in macs
+        assert not any(k.endswith("-sha1") for k in seen.get("kex_algs", []))
+        assert "ssh-rsa" not in seen.get("signature_algs", [])
+        assert "ssh-dss" not in seen.get("signature_algs", [])
+        assert "ssh-rsa" not in seen.get("server_host_key_algs", [])
+        assert "ssh-dss" not in seen.get("server_host_key_algs", [])
